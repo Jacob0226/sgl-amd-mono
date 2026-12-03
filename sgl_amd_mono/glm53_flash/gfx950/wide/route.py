@@ -18,26 +18,16 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import gpu, range_constexpr
 from flydsl.expr.typing import T
 
-from sgl_amd_mono.common.ops import (
-    CM_DEV,
-    bpermute_i32,
-    hw_exp,
-    hw_rcp,
-    rsrc,
-    wave_umax,
-    write_lane_i32,
-    xred,
-)
+from sgl_amd_mono.common.ops import CM_DEV, hw_exp, hw_rcp, rsrc
 from sgl_amd_mono.common.plan import WAVES
 from sgl_amd_mono.glm53_flash.gfx950.config import (
     MOE_SLOTS,
     N_EXPERTS,
-    ROUTE_SCALE,
     ROUTER_CANDIDATES,
     SHARED_EXPERT,
     TOP_K,
 )
-from sgl_amd_mono.glm53_flash.gfx950.kernel import ID_BITS, RANK_BASE, SORT5, tie_rank
+from sgl_amd_mono.glm53_flash.gfx950.kernel import top8
 from sgl_amd_mono.glm53_flash.gfx950.wide.m1a import Gemm
 
 # router [rows, 4096] x [288, 4096]^T: 64-column tiles (the last half empty), 16 K slices
@@ -75,53 +65,6 @@ def part_emit(parts, rows, sk, n0):
         )
 
     return emit
-
-
-def _top8(lane, raws, bs):
-    """``route_top8`` of the narrow kernel on this lane's candidate scores ``raws``
-    (experts lane + 64 i) and bf16 biases ``bs``: (expert id, weight) of pick ``lane``,
-    valid in lanes < TOP_K."""
-    ks, ids, rks = [], [], []
-    for i in range_constexpr(CAND):
-        e = lane + 64 * i
-        kb = (raws[i] + bs[i]).bitcast(fx.Int32)
-        ok = (kb >= 0).select(kb ^ fx.Int32(-(2**31)), ~kb)
-        valid = e < N_EXPERTS
-        ks.append(valid.select(fx.Uint32(ok), fx.Uint32(0)))
-        ids.append(valid.select(e, fx.Int32(N_EXPERTS)))
-        rks.append(valid.select(tie_rank(e), fx.Int32(RANK_BASE)))
-    for a, b in SORT5:
-        first = (ks[a] > ks[b]) | ((ks[a] == ks[b]) & (rks[a] < rks[b]))
-        ka, kb, ia, ib, ra, rb = ks[a], ks[b], ids[a], ids[b], rks[a], rks[b]
-        ks[a], ks[b] = first.select(ka, kb), first.select(kb, ka)
-        ids[a], ids[b] = first.select(ia, ib), first.select(ib, ia)
-        rks[a], rks[b] = first.select(ra, rb), first.select(rb, ra)
-    ks = [fx.Int32(k) for k in ks] + [fx.Int32(0)]
-    ids = ids + [fx.Int32(N_EXPERTS)]
-    rks = rks + [fx.Int32(RANK_BASE)]
-    mv = fx.Int32(0)
-    for k in range_constexpr(TOP_K):
-        m = wave_umax(ks[0])
-        winner = wave_umax(
-            (ks[0] == m).select(((RANK_BASE - rks[0]) << ID_BITS) | ids[0], fx.Int32(0))
-        )
-        expert = winner & fx.Int32((1 << ID_BITS) - 1)
-        hit = (ks[0] == m) & (ids[0] == expert)
-        ks = [hit.select(ks[i + 1], ks[i]) for i in range(CAND)] + [ks[CAND]]
-        ids = [hit.select(ids[i + 1], ids[i]) for i in range(CAND)] + [ids[CAND]]
-        rks = [hit.select(rks[i + 1], rks[i]) for i in range(CAND)] + [rks[CAND]]
-        mv = write_lane_i32(expert, k, mv)
-    e = mv
-    src = (e % 64) * 4
-    got = [bpermute_i32(src, r.bitcast(fx.Int32)) for r in raws]
-    raw = got[0]
-    for i in range_constexpr(1, CAND):
-        raw = (e // 64 == i).select(got[i], raw)
-    raw = (lane < TOP_K).select(raw.bitcast(fx.Float32), fx.Float32(0.0))
-    tot = raw
-    for off in (1, 2, 4):
-        tot = xred(tot, off, lambda a, b: a + b)
-    return e, raw * (hw_rcp(tot) * ROUTE_SCALE)
 
 
 @flyc.jit
@@ -179,7 +122,7 @@ def route_row(tid, t, rows, ks, parts, bias, ids_out, w_out, logits, red, shared
                 mask=lane + 64 * i < N_EXPERTS,
             )
             raws.append(hw_rcp(1.0 + hw_exp(-logit)))
-        e, wt = _top8(lane, raws, bs)
+        e, wt = top8(lane, raws, bs)
         sh = lane == TOP_K
         ok = lane < MOE_SLOTS
         # device-coherent: the launch's sort CTA reads them

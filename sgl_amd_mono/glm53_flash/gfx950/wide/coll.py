@@ -26,6 +26,7 @@ from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, bf2_f32, bf16_pair, rsrc, uniform
 from sgl_amd_mono.common.plan import BLOCKS, THREADS, WAVES
 from sgl_amd_mono.glm53_flash.gfx950.config import HIDDEN
+from sgl_amd_mono.kimi_k31.gfx950.stages.coll import _Context
 
 
 def pieces(rows, rb, bn, tp):
@@ -71,30 +72,11 @@ def peer_bytes(rows, rb, bn, tp, oneshot=False, t1=False):
 def prefixed(c, pre, names=("rs", "ag", "fl", "agf")):
     """A view of region context ``c`` whose ``<name>_of`` / ``<name>_own`` are ``c``'s
     ``<pre><name>`` ones (the shared helpers then work on a second region set)."""
-    v = _View({k: c[k] for k in ("tid", "bid", "rank", "put", "put_words", "poll")})
+    v = _Context({k: c[k] for k in ("tid", "bid", "rank", "put", "put_words", "poll")})
     for n in names:
         v[f"{n}_of"] = c[f"{pre}{n}_of"]
         v.lazy[f"{n}_own"] = lambda n=n: c[f"{pre}{n}_own"]
     return v
-
-
-class _View(dict):
-    """``_own`` entries formed at each use, as in ``region_context``."""
-
-    def __init__(self, *a):
-        super().__init__(*a)
-        self.lazy = {}
-
-    def __getitem__(self, k):
-        if not dict.__contains__(self, k) and k in self.lazy:
-            return self.lazy[k]()
-        return super().__getitem__(k)
-
-    def __contains__(self, k):
-        return dict.__contains__(self, k) or k in self.lazy
-
-    def get(self, k, default=None):
-        return self[k] if k in self else default
 
 
 @flyc.jit

@@ -16,7 +16,7 @@ import importlib.util
 
 import torch
 
-from sgl_amd_mono.glm53_flash import HF_CONFIG, LINEAR_ATTN_CONFIG, wide
+from sgl_amd_mono.glm53_flash import checkpoint_reasons, state_reasons, wide
 
 # The SGLang names this module reads (test/unit/test_contract.py pins them)
 SGLANG_READS = {
@@ -32,33 +32,12 @@ SGLANG_READS = {
 }
 
 
-def _text(config):
-    return getattr(config, "text_config", config)
-
-
 def config_disable_reasons(cfg, hf_config) -> list[str]:
     from sglang.srt.configs.mamba_utils import mamba2_state_dtype
 
-    text = _text(hf_config)
-    reasons = [
-        f"needs GLM-5.3-Flash's {key} = {want!r}, got {getattr(text, key, None)!r}"
-        for key, want in HF_CONFIG.items()
-        if getattr(text, key, None) != want
-    ]
-    linear = getattr(text, "linear_attn_config", None) or {}
-    reasons += [
-        f"needs GLM-5.3-Flash's linear_attn_config {key} = {want!r}"
-        for key, want in LINEAR_ATTN_CONFIG.items()
-        if linear.get(key) != want
-    ]
-    dtypes = mamba2_state_dtype(hf_config)
-    if dtypes.temporal not in (torch.float32, torch.bfloat16) or (
-        dtypes.conv != torch.bfloat16
-    ):
-        reasons.append(
-            f"needs the KDA state in f32 or bf16 and its conv state in bf16, got "
-            f"{dtypes.temporal} and {dtypes.conv}"
-        )
+    reasons = checkpoint_reasons(hf_config) + state_reasons(
+        mamba2_state_dtype(hf_config)
+    )
     # the target's verify steps of the NextN draft (NEXTN resolves to EAGLE)
     if cfg.speculative_algorithm != "EAGLE":
         reasons.append(

@@ -228,6 +228,56 @@ def tie_rank(expert):
     return (lane_rank << 5) | (((vec4 >> 6) << 2) | (expert & 3))
 
 
+def top8(lane, raws, bs):
+    """Top-8 over 288 experts of one whole wave: this lane's candidate scores ``raws``
+    (experts lane + 64 i) and bf16 biases ``bs``. Every FP32 bit of (sigmoid + bias) is
+    kept; equal keys go to the lower ``tie_rank``. Returns (expert id, route weight =
+    raw score / sum of the 8 raw scores * ROUTE_SCALE) of pick ``lane``, valid in lanes
+    < TOP_K."""
+    ks, ids, rks = [], [], []
+    for i in range_constexpr(ROUTER_CANDIDATES):
+        e = lane + 64 * i
+        kb = (raws[i] + bs[i]).bitcast(fx.Int32)
+        ok = (kb >= 0).select(kb ^ fx.Int32(-(2**31)), ~kb)
+        valid = e < N_EXPERTS
+        ks.append(valid.select(fx.Uint32(ok), fx.Uint32(0)))
+        ids.append(valid.select(e, fx.Int32(N_EXPERTS)))
+        rks.append(valid.select(tie_rank(e), fx.Int32(RANK_BASE)))
+    for a, b in SORT5:
+        first = (ks[a] > ks[b]) | ((ks[a] == ks[b]) & (rks[a] < rks[b]))
+        ka, kb, ia, ib, ra, rb = ks[a], ks[b], ids[a], ids[b], rks[a], rks[b]
+        ks[a], ks[b] = first.select(ka, kb), first.select(kb, ka)
+        ids[a], ids[b] = first.select(ia, ib), first.select(ib, ia)
+        rks[a], rks[b] = first.select(ra, rb), first.select(rb, ra)
+    ks = [fx.Int32(k) for k in ks] + [fx.Int32(0)]
+    ids = ids + [fx.Int32(N_EXPERTS)]
+    rks = rks + [fx.Int32(RANK_BASE)]
+    mv = fx.Int32(0)  # lane k: the expert ID of pick k
+    n = ROUTER_CANDIDATES
+    for k in range_constexpr(TOP_K):
+        m = wave_umax(ks[0])
+        winner = wave_umax(
+            (ks[0] == m).select(((RANK_BASE - rks[0]) << ID_BITS) | ids[0], fx.Int32(0))
+        )
+        expert = winner & fx.Int32((1 << ID_BITS) - 1)
+        hit = (ks[0] == m) & (ids[0] == expert)
+        ks = [hit.select(ks[i + 1], ks[i]) for i in range(n)] + [ks[n]]
+        ids = [hit.select(ids[i + 1], ids[i]) for i in range(n)] + [ids[n]]
+        rks = [hit.select(rks[i + 1], rks[i]) for i in range(n)] + [rks[n]]
+        mv = write_lane_i32(expert, k, mv)
+    e = mv
+    src = (e % 64) * 4
+    got = [bpermute_i32(src, r.bitcast(fx.Int32)) for r in raws]
+    raw = got[0]
+    for i in range_constexpr(1, n):
+        raw = (e // 64 == i).select(got[i], raw)
+    raw = (lane < TOP_K).select(raw.bitcast(fx.Float32), fx.Float32(0.0))
+    tot = raw
+    for off in (1, 2, 4):
+        tot = _xred(tot, off, lambda a, b: a + b)
+    return e, raw * (_rcp(tot) * ROUTE_SCALE)
+
+
 class _Guard(guard.Guard):
     """The launch's guard, with the deadline and the stop words read wave-uniform, so
     the waits' stop decisions stay scalar."""
@@ -1162,60 +1212,14 @@ def build_flash_kernel(key: FlashBuild):
             ]
 
         def route_top8(s, bs):
-            """Top-8 of sample s over 288 experts (one whole wave, after the scores).
-
-            Every FP32 bit of (sigmoid + bias) is kept; equal keys go to the lower
-            ``tie_rank``. Returns (expert id, route weight = raw score / sum of the 8 raw
-            scores * ROUTE_SCALE) of pick ``lane``, valid in lanes < TOP_K."""
+            """``top8`` of sample s (one whole wave, after the scores)."""
             raws = getf_many(
                 [
                     (mb("scores"), s * N_EXPERTS + fx.min(candidate(i), N_EXPERTS - 1))
                     for i in range(ROUTER_CANDIDATES)
                 ]
             )
-            ks, ids, rks = [], [], []
-            for i in range_constexpr(ROUTER_CANDIDATES):
-                kb = (raws[i] + bs[i]).bitcast(fx.Int32)
-                ok = (kb >= 0).select(kb ^ fx.Int32(-(2**31)), ~kb)
-                valid = candidate(i) < N_EXPERTS
-                ks.append(valid.select(fx.Uint32(ok), fx.Uint32(0)))
-                ids.append(valid.select(candidate(i), fx.Int32(N_EXPERTS)))
-                rks.append(valid.select(tie_rank(candidate(i)), fx.Int32(RANK_BASE)))
-            for a, b in SORT5:
-                first = (ks[a] > ks[b]) | ((ks[a] == ks[b]) & (rks[a] < rks[b]))
-                ka, kb, ia, ib, ra, rb = ks[a], ks[b], ids[a], ids[b], rks[a], rks[b]
-                ks[a], ks[b] = first.select(ka, kb), first.select(kb, ka)
-                ids[a], ids[b] = first.select(ia, ib), first.select(ib, ia)
-                rks[a], rks[b] = first.select(ra, rb), first.select(rb, ra)
-            ks = [fx.Int32(k) for k in ks] + [fx.Int32(0)]
-            ids = ids + [fx.Int32(N_EXPERTS)]
-            rks = rks + [fx.Int32(RANK_BASE)]
-            mv = fx.Int32(0)  # lane k: the expert ID of pick k
-            for k in range_constexpr(TOP_K):
-                m = wave_umax(ks[0])
-                winner = wave_umax(
-                    (ks[0] == m).select(
-                        ((RANK_BASE - rks[0]) << ID_BITS) | ids[0], fx.Int32(0)
-                    )
-                )
-                expert = winner & fx.Int32((1 << ID_BITS) - 1)
-                hit = (ks[0] == m) & (ids[0] == expert)
-                n = ROUTER_CANDIDATES
-                ks = [hit.select(ks[i + 1], ks[i]) for i in range(n)] + [ks[n]]
-                ids = [hit.select(ids[i + 1], ids[i]) for i in range(n)] + [ids[n]]
-                rks = [hit.select(rks[i + 1], rks[i]) for i in range(n)] + [rks[n]]
-                mv = write_lane_i32(expert, k, mv)
-            e = mv
-            src = (e % 64) * 4
-            got = [bpermute_i32(src, r.bitcast(fx.Int32)) for r in raws]
-            raw = got[0]
-            for i in range_constexpr(1, ROUTER_CANDIDATES):
-                raw = (e // 64 == i).select(got[i], raw)
-            raw = (lane < TOP_K).select(raw.bitcast(fx.Float32), fx.Float32(0.0))
-            tot = raw
-            for off in (1, 2, 4):
-                tot = _xred(tot, off, lambda a, b: a + b)
-            return e, raw * (_rcp(tot) * ROUTE_SCALE)
+            return top8(lane, raws, bs)
 
         def peer_reduce(region, t, out_fn, tile):
             """Push BF16 partials to every peer, then sum them in rank order. The

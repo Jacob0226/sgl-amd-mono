@@ -56,8 +56,8 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53_flash import (
-    HF_CONFIG,
-    LINEAR_ATTN_CONFIG,
+    checkpoint_reasons,
+    state_reasons,
     wide,
     wide_spec,
 )
@@ -317,31 +317,13 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
     ]
     if cfg.enable_linear_replayssm_spec:
         return reasons + wide_spec.config_disable_reasons(cfg, hf_config)
-    text = _text(hf_config)
-    reasons += [
-        f"needs GLM-5.3-Flash's {key} = {want!r}, got {getattr(text, key, None)!r}"
-        for key, want in HF_CONFIG.items()
-        if getattr(text, key, None) != want
-    ]
+    reasons += checkpoint_reasons(hf_config)
     reasons += [
         f"{arg} {getattr(cfg, arg)!r} is not one of {list(ok)}"
         for arg, ok in _NARROW_ARGS.items()
         if getattr(cfg, arg) not in ok
     ]
-    linear = getattr(text, "linear_attn_config", None) or {}
-    reasons += [
-        f"needs GLM-5.3-Flash's linear_attn_config {key} = {want!r}"
-        for key, want in LINEAR_ATTN_CONFIG.items()
-        if linear.get(key) != want
-    ]
-    dtypes = _state_dtypes()
-    if dtypes.temporal not in (torch.float32, torch.bfloat16) or (
-        dtypes.conv != torch.bfloat16
-    ):
-        reasons.append(
-            f"needs the KDA state in f32 or bf16 and its conv state in bf16, got "
-            f"{dtypes.temporal} and {dtypes.conv}"
-        )
+    reasons += state_reasons(_state_dtypes())
     if cfg.page_size not in (None, PAGE_SIZE):
         reasons.append(
             f"--page-size {cfg.page_size}: the kpool caches need {PAGE_SIZE}"

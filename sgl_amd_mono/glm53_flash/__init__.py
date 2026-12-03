@@ -51,3 +51,33 @@ LINEAR_ATTN_CONFIG = dict(
     short_conv_kernel_size=4,
     gate_lower_bound=-5.0,
 )
+
+
+def checkpoint_reasons(hf_config) -> list[str]:
+    """Where ``hf_config``'s text model differs from the shapes the launches build."""
+    text = getattr(hf_config, "text_config", hf_config)
+    linear = getattr(text, "linear_attn_config", None) or {}
+    return [
+        f"needs GLM-5.3-Flash's {key} = {want!r}, got {getattr(text, key, None)!r}"
+        for key, want in HF_CONFIG.items()
+        if getattr(text, key, None) != want
+    ] + [
+        f"needs GLM-5.3-Flash's linear_attn_config {key} = {want!r}"
+        for key, want in LINEAR_ATTN_CONFIG.items()
+        if linear.get(key) != want
+    ]
+
+
+def state_reasons(dtypes) -> list[str]:
+    """Whether SGLang's KDA state dtypes (``mamba2_state_dtype``) are ones the launches
+    take: the recurrent state f32 or bf16, the conv state bf16."""
+    import torch
+
+    if dtypes.temporal in (torch.float32, torch.bfloat16) and (
+        dtypes.conv == torch.bfloat16
+    ):
+        return []
+    return [
+        f"needs the KDA state in f32 or bf16 and its conv state in bf16, got "
+        f"{dtypes.temporal} and {dtypes.conv}"
+    ]

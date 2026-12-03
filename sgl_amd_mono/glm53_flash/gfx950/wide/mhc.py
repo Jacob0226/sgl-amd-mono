@@ -95,10 +95,6 @@ def sigmoid(a):
     return div(fx.Float32(1.0), 1.0 + hw_exp(-a))
 
 
-def _plus(t0, v):
-    return v if isinstance(t0, int) and t0 == 0 else v + t0
-
-
 # ---------------------------------------------------------------- slice
 VEC = 8  # columns a slice unit: one 16 B load of a bf16 row
 UNITS = KT // VEC  # units a row
