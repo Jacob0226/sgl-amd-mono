@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""The GLM-5.3-Flash wide layer launch (milestone 1): one persistent launch (BLOCKS
+"""The GLM-5.3-Flash wide layer launch: one persistent launch (BLOCKS
 CTAs, one task loop a stage, no grid barrier) a KDA layer on each of ``tp`` ranks:
 
     (``t1``: the previous layer's FFN exit first)
@@ -12,18 +12,19 @@ CTAs, one task loop a stage, no grid barrier) a KDA layer on each of ``tp`` rank
     kda     (request, head): f_b / g_b, conv, ring verify, gated RMSNorm -> core
     oproj   this rank's partial core @ W_o^T, K slices merged in a local tile, each
             slice's band of rows pushed to the column owner (RS)
-    reduce  the owner sums its pieces in rank order and stores them on every rank (AG);
-            with ``oneshot`` none: oproj pushes to every rank, fseam sums the sources
+    reduce  the owner sums its pieces in rank order and stores them on every rank (AG)
     fseam   FFN mHC slices: R_mid = post o + comb R (hc_post) and their mixes
     fgate   a row's FFN mixes -> post_f / comb_f, the FFN input x_f
     router  split-K f32 partials of x_f @ W_r^T (``route``)
     route   a row: logits [rows, 288] f32, sigmoid, top-8 + the shared slot -> ids /
             weights [rows, 9]
 
-``stop`` ends the launch after a stage (``STOPS``). Without ``body`` (a DSA layer's
-seams) the launch runs [t1] aseam agate, then (``stop="route"``) router route [sort]
-on agate's x: before the attention, the previous MoE's exit and the attention input
-(``stop="agate"``); after it, the attention's exit and the FFN input with its route. Hand-offs inside a rank: tagged
+    sort    the routed rows in expert order for the MoE (``sort``)
+
+Without ``body`` (a DSA layer's seams) the launch runs [t1] aseam agate, then
+(``stop="route"``) router route sort on agate's x: before the attention, the previous
+MoE's exit and the attention input (``stop="agate"``); after it, the attention's exit
+and the FFN input with its route. Hand-offs inside a rank: tagged
 mailbox pairs (tag = epoch + 1) for the slice partials, flag words (:= epoch + 1) for
 x rows, KDA heads and x_f rows, monotonic counters on their own lines for the GEMM
 tiles; across ranks: Kimi's flag format in the parity halves of the peer buffer.
@@ -36,7 +37,7 @@ from flydsl.expr import const_expr, gpu, rocdl
 from flydsl.expr.typing import T
 
 from sgl_amd_mono.common.epoch import EPOCH_MARKS, epoch_begin, epoch_end
-from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, rsrc, uniform
+from sgl_amd_mono.common.ops import CM_DEV, CM_SYS, ld_i32, rsrc, uniform
 from sgl_amd_mono.common.plan import (
     BLOCKS,
     THREADS,
@@ -44,30 +45,29 @@ from sgl_amd_mono.common.plan import (
     kernel_sources,
     key_tuple,
 )
-from sgl_amd_mono.common.sync import Mailbox, sreg
+from sgl_amd_mono.common.sync import Mailbox, _spin, sreg
 from sgl_amd_mono.glm53_flash.gfx950.config import HIDDEN, N_EXPERTS
 from sgl_amd_mono.glm53_flash.gfx950.wide import coll, kda, mhc, route, sort, tile_dma
-from sgl_amd_mono.glm53_flash.gfx950.wide.m1a import (
-    CNT_STRIDE,
-    TRACE_POINTS,
-    Gemm,
-    _count,
-    _flag,
-    _head_tiles,
-    _stamp,
-    _wait_words,
-    inproj_cfg,
-)
+from sgl_amd_mono.glm53_flash.gfx950.wide.tile_dma import Gemm
 from sgl_amd_mono.kimi_k31.gfx950.stages import coll as kcoll
 from sgl_amd_mono.kimi_k31.gfx950.stages.gemm_coll import _arrive_all, _push_band_flag
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import atomic_lin
 
 SOURCES = kernel_sources(__name__)
 
-STOPS = ("kda", "reduce", "fgate", "route")
-SEAM_STOPS = ("agate", "route")
+STOPS = ("agate", "route")
+CNT_STRIDE = 32  # words between counters: one 128 B line each
 
-# o_proj [rows, 2048] x [4096, 2048]^T, the fastest direct-to-LDS cfg a width (dma_bench)
+# in_proj [rows, 4096] x [6416, 4096]^T, the fastest direct-to-LDS cfg a width
+INPROJ = {
+    18: Gemm(32, 128, 2, 4, 4, 128, 4),
+    36: Gemm(64, 128, 2, 4, 4, 64, 6),
+    72: Gemm(128, 128, 2, 4, 4, 64, 4),
+    96: Gemm(128, 128, 2, 4, 4, 64, 4),
+    144: Gemm(96, 128, 2, 4, 2, 64, 4),
+    192: Gemm(96, 128, 2, 4, 2, 64, 4),
+}
+# o_proj [rows, 2048] x [4096, 2048]^T, the same
 OPROJ = {
     32: Gemm(32, 64, 2, 4, 4, 64, 6),
     64: Gemm(64, 64, 2, 4, 4, 64, 6),
@@ -77,11 +77,15 @@ OPROJ = {
 }
 
 
+def inproj_cfg(rows):
+    return INPROJ[min(w for w in INPROJ if w >= rows)]
+
+
 def oproj_cfg(rows):
     return OPROJ[min(w for w in OPROJ if w >= rows)]
 
 
-def scratch_layout(rows, tt, trace=False):
+def scratch_layout(rows, tt):
     """Word offsets in the (local) scratch buffer."""
     g, go, gr = inproj_cfg(rows), oproj_cfg(rows), route.rgate_cfg(rows)
     offs, w = {}, 0
@@ -102,10 +106,49 @@ def scratch_layout(rows, tt, trace=False):
     take("cnt_r", CNT_STRIDE * route.n_tiles(gr) * -(-rows // gr.bm))
     take("parts", gr.ks * rows * N_EXPERTS)
     take("sflag", rows)
-    if trace:
-        take("trace", BLOCKS * TRACE_POINTS * 2)
     offs["end"] = w
     return offs
+
+
+@flyc.jit
+def _count(tid, cnt):
+    """Drain this CTA's stores, then add one to the counter at ``cnt``."""
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    if tid == 0:
+        ptr = fx.inttoptr(fx.PointerType.get(T.i32, fx.AddressSpace.Global, 4), cnt)
+        fx.llvm.atomic_add(ptr, fx.Int32(1), syncscope="agent")
+    gpu.barrier()
+
+
+@flyc.jit
+def _flag(tid, base, i, v):
+    """Drain this CTA's stores, then word ``i`` of ``base`` := ``v``."""
+    rocdl.s_waitcnt(vmcnt=0)
+    gpu.barrier()
+    if tid == 0:
+        bo.buffer_store(v, rsrc(base), i, cache_modifier=CM_DEV)
+
+
+@flyc.jit
+def _wait_words(tid, n, base, idx, target):
+    """Threads below ``n`` spin until word ``idx`` (their own) of ``base`` reaches
+    ``target`` (flags and counters only grow); then the CTA goes on together."""
+    if tid < n:
+        _spin(lambda: ld_i32(base, idx, CM_DEV), lambda v: (v - target) < 0)
+    gpu.barrier()
+
+
+def _head_tiles(hv, bn, i):
+    """Column tile ``i`` of the ones KDA head ``hv`` reads: its q, k, v columns, then
+    the shared tail (beta, f_a, g_a); and how many there are."""
+    per = kda.KD // bn
+    nq = 3 * per
+    tail0 = kda.BETA_0 // bn
+    nt = nq + (kda.NPROJ - 1) // bn - tail0 + 1
+    r, j = i // per, i % per
+    qkv = (r * kda.P + hv * kda.KD) // bn + j
+    return (i < nq).select(qkv, tail0 + i - nq), nt
 
 
 @flyc.jit
@@ -138,34 +181,14 @@ def build(
     state_bf16,
     has_iw,
     stop="route",
-    trace=False,
-    shared_w=1.0,
-    oneshot=False,
     t1=False,
-    moe_sort=False,
     body=True,
 ):
     keyed = key_tuple(locals(), SOURCES)
-    key = (
-        rows,
-        tt,
-        tp,
-        lower_bound,
-        onorm_eps,
-        state_bf16,
-        has_iw,
-        stop,
-        trace,
-        shared_w,
-        oneshot,
-        t1,
-        moe_sort,
-        body,
-    )
+    key = (rows, tt, tp, lower_bound, onorm_eps, state_bf16, has_iw, stop, t1, body)
     if key in _BUILDS:
         return _BUILDS[key]
-    assert rows % tt == 0 and stop in (STOPS if body else SEAM_STOPS)
-    level = STOPS.index(stop) if body else -1
+    assert rows % tt == 0 and stop in STOPS and (stop == "route" or not body)
     do_route = stop == "route"
     reqs = rows // tt
     g = inproj_cfg(rows)
@@ -179,8 +202,6 @@ def build(
     sl = HIDDEN // tp
     ct_o = sl // go.bn
     n_pieces = coll.pieces(rows, rb_o, go.bn, tp)
-    n_reduce = 0 if oneshot else n_pieces
-    pf = coll.full_pieces(rows, rb_o, go.bn)
     # a body launch spills past 48-row bands; a seam launch keeps one round of tasks
     band_cap = 48 if body else 96
     n_seam = mhc.tasks(rows, band_cap)
@@ -189,8 +210,8 @@ def build(
     n_router = ntr * gr.ks * tmr
     br = rows // mhc.bands(rows, band_cap)
     nbw = (br - 1) // rb_o + 2  # AG bands a slice band can touch
-    sc = scratch_layout(rows, tt, trace)
-    poffs, half = coll.layout(rows, rb_o, go.bn, tp, oneshot, t1)
+    sc = scratch_layout(rows, tt)
+    poffs, half = coll.layout(rows, rb_o, go.bn, tp, t1)
     n_tpush = -(-rows // rb_o) * (HIDDEN // go.bn) if t1 else 0
     n_treduce = n_pieces if t1 else 0
     lw = mhc.lds_words(rows, band_cap)
@@ -241,7 +262,7 @@ def build(
     sly = sort.layout(rows)
     # the CTA the sort task lands on: first past the route rows (stage bases are static)
     body_tasks = (
-        n_inproj + reqs * kda.NH + n_oproj + n_reduce + n_seam + rows if body else 0
+        n_inproj + reqs * kda.NH + n_oproj + n_pieces + n_seam + rows if body else 0
     )
     sort_cta = (
         n_seam + rows + body_tasks + n_router + rows + (n_tpush + n_treduce)
@@ -251,7 +272,7 @@ def build(
 
     @flyc.kernel(
         name=f"g53w_layer_r{rows}_t{tt}_tp{tp}_s{int(state_bf16)}_iw{int(has_iw)}_{stop}"
-        f"_tr{int(trace)}_os{int(oneshot)}_t1{int(t1)}_b{int(body)}",
+        f"_t1{int(t1)}_b{int(body)}",
         known_block_size=[THREADS, 1, 1],
     )
     def kernel(
@@ -337,12 +358,7 @@ def build(
         epoch_begin(cb, epoch, ep)
         box = Mailbox(ep + 1)
 
-        def stamp(point):
-            if const_expr(trace):
-                _stamp(tid, bid, scratch, sc["trace"], point)
-
-        stamp(0)
-        if const_expr(moe_sort):
+        if const_expr(do_route):
             if bid == sort_cta:
                 sort.sort_reset(tid, sly, sbuf)
 
@@ -457,12 +473,10 @@ def build(
             if const_expr(t1):
                 _poll_ag(ct, task, rows, br, rb_o, go.bn, sl, n_pieces, nbw)
             mhc.slice_task(mca, task)
-        stamp(1)
         # ---- agate
         base += n_seam
         for t in range(first_task(bid, base), rows, BLOCKS):
             mhc.gate_row(mca, t)
-        stamp(2)
         # ---- inproj
         base += rows
         if const_expr(body):
@@ -504,7 +518,6 @@ def build(
                     ),
                 )
                 _count(tid, cnt_p + fx.Int64((task % tn) * CNT_STRIDE * 4))
-            stamp(3)
             # ---- kda
             base += n_inproj
 
@@ -564,8 +577,7 @@ def build(
             )
             for task in range(first_task(bid, base), reqs * kda.NH, BLOCKS):
                 kda.kda_head(kc, task // kda.NH, task % kda.NH, kl)
-            stamp(4)
-        if const_expr(body and level >= 1):
+        if const_expr(body):
             co = kcoll.region_context(peers, rank, epoch, 0, poffs, half, tid, bid)
             # ---- oproj: (tile, K slice) tasks, a tile's slices consecutive
             base += reqs * kda.NH
@@ -612,47 +624,26 @@ def build(
                 )
                 _arrive_all(tid, cnt_o, tile, go.ks, kl, CNT_STRIDE)
                 ob = (m0 + sk * rb_o) // rb_o
-                if const_expr(oneshot):
-                    coll.push_all(
-                        co,
-                        acc_o,
-                        rows,
-                        m0 + sk * rb_o,
-                        rb_o,
-                        n0,
-                        go.bn,
-                        tp,
-                        ob * (HIDDEN // go.bn) + n0 // go.bn,
-                    )
-                else:
-                    _push_band_flag(
-                        co,
-                        acc_o,
-                        rows,
-                        HIDDEN,
-                        m0 + sk * rb_o,
-                        rb_o,
-                        n0,
-                        go.bn,
-                        go.ks,
-                        "linbf",
-                        sl,
-                        ob * ct_o + (n0 % sl) // go.bn,
-                    )
-            stamp(5)
+                _push_band_flag(
+                    co,
+                    acc_o,
+                    rows,
+                    HIDDEN,
+                    m0 + sk * rb_o,
+                    rb_o,
+                    n0,
+                    go.bn,
+                    go.ks,
+                    "linbf",
+                    sl,
+                    ob * ct_o + (n0 % sl) // go.bn,
+                )
             # ---- reduce + broadcast: this rank's column slice
             base += n_oproj
-            if const_expr(not oneshot):
-                for piece in range(first_task(bid, base), n_reduce, BLOCKS):
-                    coll.reduce_bcast(co, piece, rows, rb_o, go.bn, tp)
-            stamp(6)
-        if const_expr(body and level >= 2):
+            for piece in range(first_task(bid, base), n_pieces, BLOCKS):
+                coll.reduce_bcast(co, piece, rows, rb_o, go.bn, tp)
             # ---- fseam: R_mid = post o + comb R, the FFN mixes
-            base += n_reduce
-            if const_expr(oneshot):
-                o_args = dict(x_in=co["os_own"].value, x_parts=(tp, rows * HIDDEN))
-            else:
-                o_args = dict(x_in=co["ag_own"].value)
+            base += n_pieces
             mcf = seam_ctx(
                 "pmix_f",
                 dict(
@@ -667,29 +658,19 @@ def build(
                     norm_w=norm_w_f,
                     post_out=post_f,
                     comb_out=comb_f,
-                    **o_args,
+                    x_in=co["ag_own"].value,
                 ),
                 x_store(x_f),
                 lambda t: _flag(tid, scratch, sc["xfflag"] + t, ep + 1),
                 x_cm=CM_SYS,
             )
             for task in range(first_task(bid, base), n_seam, BLOCKS):
-                if const_expr(oneshot):
-                    c0 = (task % mhc.SLICES) * mhc.COLS
-                    tb = (task // mhc.SLICES) * br
-                    last = (fx.min(tb + br, rows) - 1) // rb_o
-                    band = fx.min(tb // rb_o + tid % nbw, last)
-                    idx = (tid // nbw) * pf + band * (HIDDEN // go.bn) + c0 // go.bn
-                    _poll_peer(co, tp * nbw, "osf_own", idx)
-                else:
-                    _poll_ag(co, task, rows, br, rb_o, go.bn, sl, n_pieces, nbw)
+                _poll_ag(co, task, rows, br, rb_o, go.bn, sl, n_pieces, nbw)
                 mhc.slice_task(mcf, task)
-            stamp(7)
             # ---- fgate
             base += n_seam
             for t in range(first_task(bid, base), rows, BLOCKS):
                 mhc.gate_row(mcf, t)
-            stamp(8)
         if const_expr(do_route):
             # ---- router: (column tile, K slice, row tile) tasks, on fgate's x_f (agate's
             # x without a body)
@@ -736,7 +717,6 @@ def build(
                     ),
                 )
                 _count(tid, cnt_r + fx.Int64((mt * ntr + nt) * CNT_STRIDE * 4))
-            stamp(10)
             # ---- route
             base += n_router
             for t in range(first_task(bid, base), rows, BLOCKS):
@@ -747,40 +727,34 @@ def build(
                     sc["cnt_r"] + ((t // gr.bm) * ntr + tid) * CNT_STRIDE,
                     (ep + 1) * gr.ks,
                 )
-                stamp(12)
                 route.route_row(
-                    tid, t, rows, gr.ks, parts, bias_r, ids, wts, logits, cl, shared_w
+                    tid, t, rows, gr.ks, parts, bias_r, ids, wts, logits, cl
                 )
-                if const_expr(moe_sort):
-                    _flag(tid, scratch, sc["sflag"] + t, ep + 1)
-            stamp(11)
-            if const_expr(moe_sort):
-                # ---- sort: one CTA past the route rows; the rest zero the experts' output
-                base += rows
-                assert base % BLOCKS == sort_cta, (base, sort_cta)
-                if first_task(bid, base) == 0:
-                    sl_ = lds.srt.peek()
-                    sort.sort_rows(
-                        tid,
-                        m_tok,
-                        sly,
-                        scratch,
-                        sc["sflag"],
-                        ep + 1,
-                        ids,
-                        wts,
-                        sbuf,
-                        sl_.masks.ptr,
-                        sl_.bbl.ptr,
-                        sl_.scan.ptr,
-                    )
-                base += 1
-                r_moe = rsrc(moe_out, rows * HIDDEN * 2)
-                for r in range(first_task(bid, base), rows, BLOCKS):
-                    bo.buffer_store(zero4, r_moe, r * (HIDDEN // 2) + tid * 4)
-                stamp(13)
+                _flag(tid, scratch, sc["sflag"] + t, ep + 1)
+            # ---- sort: one CTA past the route rows; the rest zero the experts' output
+            base += rows
+            assert base % BLOCKS == sort_cta, (base, sort_cta)
+            if first_task(bid, base) == 0:
+                sl_ = lds.srt.peek()
+                sort.sort_rows(
+                    tid,
+                    m_tok,
+                    sly,
+                    scratch,
+                    sc["sflag"],
+                    ep + 1,
+                    ids,
+                    wts,
+                    sbuf,
+                    sl_.masks.ptr,
+                    sl_.bbl.ptr,
+                    sl_.scan.ptr,
+                )
+            base += 1
+            r_moe = rsrc(moe_out, rows * HIDDEN * 2)
+            for r in range(first_task(bid, base), rows, BLOCKS):
+                bo.buffer_store(zero4, r_moe, r * (HIDDEN // 2) + tid * 4)
         epoch_end(cb, epoch, ep)
-        stamp(9)
 
     @flyc.jit
     def launch(
@@ -930,11 +904,9 @@ def build(
         n_router=n_router,
         scratch_words=sc["end"],
         epoch_words=EPOCH_MARKS + BLOCKS,
-        peer_bytes=coll.peer_bytes(rows, rb_o, go.bn, tp, oneshot, t1),
-        oneshot=oneshot,
+        peer_bytes=coll.peer_bytes(rows, rb_o, go.bn, tp, t1),
         t1=t1,
         n_tpush=n_tpush,
-        moe_sort=moe_sort,
         sort_layout=sly,
     )
     _BUILDS[key] = launch

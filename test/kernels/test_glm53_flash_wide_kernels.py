@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
-"""GLM-5.3-Flash's wide verify launch (``glm53_flash.gfx950.wide``) against torch and
-the standalone stages, at the request counts of the smallest, a middle and the
-largest MoE order: the layer launch at TP4 on its own and after a run's first layer
-(``--t1``: the previous MoE's all-reduce and mHC write-back), a chain of launches
-eager and replayed in a HIP graph, and each stage alone on one GPU (the mHC pre
-slices, the KDA verify task, milestone 1a, the direct-to-LDS tile GEMM). Each script
-prints PASS or FAIL (``glm53_flash_wide/*.py`` say what each compares)."""
+"""GLM-5.3-Flash's wide verify launch (``glm53_flash.gfx950.wide``) against torch, at
+the request counts of the smallest, a middle and the largest MoE order, at TP4: each
+launch the server builds (a KDA layer's, on its own and after a run's first layer
+(``--t1``: the previous MoE's all-reduce and mHC write-back); a DSA layer's seams
+before and after its attention) and a chain of launches eager and replayed in a HIP
+graph. Each script prints PASS or FAIL (``glm53_flash_wide/*.py`` say what each
+compares)."""
 
 import subprocess
 import sys
@@ -57,20 +57,34 @@ class TestMonoGlm53FlashWideKernels(CustomTestCase):
     def test_chain_eager_and_replayed(self):
         self._run("chain_bench.py", "--reqs", REQS, tp=wide.TP)
 
-    def test_mhc_pre_stages(self):
-        rows = ",".join(
-            str(r * wide.SUPPORTED_L[0]) for r in (min(wide.REQ_BUCKETS), 16)
+    def test_dsa_seam_before_the_attention(self):
+        self._run(
+            "layer_bench.py", "--reqs", REQS, "--no-body", "--stop", "agate", tp=wide.TP
         )
-        self._run("mhc_bench.py", "--rows", rows)
 
-    def test_kda_verify_task(self):
-        self._run("kda_bench.py", "--reqs", REQS)
+    def test_dsa_seam_before_the_attention_after_a_moe(self):
+        self._run(
+            "layer_bench.py",
+            "--reqs",
+            REQS,
+            "--no-body",
+            "--stop",
+            "agate",
+            "--t1",
+            tp=wide.TP,
+        )
 
-    def test_milestone_1a(self):
-        self._run("m1a_bench.py", "--reqs", REQS)
-
-    def test_tile_gemm_stage(self):
-        self._run("dma_bench.py")
+    def test_dsa_seam_after_the_attention(self):
+        self._run(
+            "layer_bench.py",
+            "--reqs",
+            REQS,
+            "--no-body",
+            "--stop",
+            "route",
+            "--t1",
+            tp=wide.TP,
+        )
 
 
 if __name__ == "__main__":

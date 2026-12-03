@@ -5,8 +5,8 @@
 """GLM-5.3-Flash mHC pre (and the hc_post folded in front of it) for 16-128 rows,
 on a residual every TP rank holds in full.
 
-Two stages, handing off through ``c["put"]`` / ``c["getn"]`` (plain stores and loads in
-a standalone launch, flagged mailboxes in the layer launch):
+Two stages, handing off through ``c["put"]`` / ``c["getn"]`` (the layer launch's
+flagged mailboxes):
 
 - ``slice_task(c, task)``: hidden columns 32 task .. + 32 of every row. With ``x_in``
   it first applies the owed hc_post, R' = post x + comb^T R (bf16), and stores R';
@@ -38,7 +38,7 @@ from sgl_amd_mono.common.ops import (
     hw_rsq,
     rsrc,
 )
-from sgl_amd_mono.common.plan import THREADS, WAVES, kernel_sources, key_tuple
+from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.glm53_flash.gfx950.config import (
     EPS,
     HC_EPS,
@@ -137,19 +137,7 @@ def _slice_loads(c, c0, tb, u):
         return (_ld_row8(a["res_in"], (t * HC + o) * HIDDEN + col, ccm, nb),)
     r = [_ld_row8(a["res_in"], (t * HC + i) * HIDDEN + col, ccm, nb) for i in range(HC)]
     cm = [ld_f32(a["comb_in"], (t * HC + i) * HC + o, ccm) for i in range(HC)]
-    if const_expr(a.get("x_parts") is None):
-        x = _ld_row8(a["x_in"], t * HIDDEN + col, c.get("x_cm", ccm))
-    else:
-        # x is the bf16 sum, in rank order, of tp bf16 planes of plane elements
-        tp, plane = a["x_parts"]
-        xs = [
-            _ld_row8(a["x_in"], p * plane + t * HIDDEN + col, c.get("x_cm", ccm))
-            for p in range(tp)
-        ]
-        x = xs[0]
-        for p in range_constexpr(1, tp):
-            x = [x[q] + xs[p][q] for q in range(VEC)]
-        x = [bf16_round(v) for v in x]
+    x = _ld_row8(a["x_in"], t * HIDDEN + col, c.get("x_cm", ccm))
     return r, cm, ld_f32(a["post_in"], t * HC + o, ccm), x
 
 
@@ -411,200 +399,3 @@ def gate_row(c, t):
                 cv, rsrc(a["comb_out"]), t * HC * HC + lane - COMB0, cache_modifier=ccm
             )
     gpu.barrier()
-
-
-# ---------------------------------------------------------------- standalone
-SOURCES = kernel_sources(__name__)
-_BUILDS: dict = {}
-
-
-def standalone(s, post, which="both"):
-    """Two launches: slices (grid SLICES), then gates (grid s). ``post``: fold the
-    owed hc_post (x_in, post_in, comb_in -> res_out) in front. ``which``: "both",
-    "slice" or "gate" (timing one stage)."""
-    keyed = key_tuple(locals(), SOURCES)
-    key = (s, post, which)
-    if key in _BUILDS:
-        return _BUILDS[key]
-    lw = lds_words(s)
-
-    lw_rl, lw_fl, lw_red = lw["rl"], lw["fl"], lw["red"]
-
-    @fx.struct
-    class Smem:
-        rl: fx.Array[fx.Float32, lw_rl, 16]
-        fl: fx.Array[fx.Float32, lw_fl, 16]
-        red: fx.Array[fx.Float32, lw_red, 16]
-
-    def ctx(args):
-        tid = fx.thread_idx.x
-        st = fx.SharedAllocator().allocate(Smem)
-        sm = st.peek()
-
-        def put(base, i, v):
-            bo.buffer_store(v, rsrc(base), i)
-
-        def getn(base, idxs):
-            return [ld_f32(base, i) for i in idxs]
-
-        def store_x(t, col, words):
-            bo.buffer_store(words, rsrc(args["x_out"]), (t * HIDDEN + col) // 2)
-
-        return dict(
-            S=s,
-            tid=tid,
-            lane=tid % 64,
-            wave=tid // 64,
-            rl=sm.rl.ptr,
-            fl=sm.fl.ptr,
-            red=sm.red.ptr,
-            args=args,
-            put=put,
-            getn=getn,
-            store_x=store_x,
-        )
-
-    def unpack(
-        res_in,
-        res_out,
-        x_in,
-        post_in,
-        comb_in,
-        hc_fn,
-        hc_scale,
-        hc_base,
-        norm_w,
-        pmix,
-        x_out,
-        post_out,
-        comb_out,
-    ):
-        a = dict(
-            res_in=res_in,
-            hc_fn=hc_fn,
-            hc_scale=hc_scale,
-            hc_base=hc_base,
-            norm_w=norm_w,
-            pmix=pmix,
-            x_out=x_out,
-            post_out=post_out,
-            comb_out=comb_out,
-        )
-        if post:
-            a.update(res_out=res_out, x_in=x_in, post_in=post_in, comb_in=comb_in)
-        return a
-
-    I64 = fx.Int64
-
-    @flyc.kernel(
-        name=f"g53w_mhc_slice_s{s}_p{int(post)}", known_block_size=[THREADS, 1, 1]
-    )
-    def slice_kernel(
-        res_in: I64,
-        res_out: I64,
-        x_in: I64,
-        post_in: I64,
-        comb_in: I64,
-        hc_fn: I64,
-        hc_scale: I64,
-        hc_base: I64,
-        norm_w: I64,
-        pmix: I64,
-        x_out: I64,
-        post_out: I64,
-        comb_out: I64,
-    ):
-        args = unpack(
-            res_in,
-            res_out,
-            x_in,
-            post_in,
-            comb_in,
-            hc_fn,
-            hc_scale,
-            hc_base,
-            norm_w,
-            pmix,
-            x_out,
-            post_out,
-            comb_out,
-        )
-        slice_task(ctx(args), fx.block_idx.x)
-
-    @flyc.kernel(
-        name=f"g53w_mhc_gate_s{s}_p{int(post)}", known_block_size=[THREADS, 1, 1]
-    )
-    def gate_kernel(
-        res_in: I64,
-        res_out: I64,
-        x_in: I64,
-        post_in: I64,
-        comb_in: I64,
-        hc_fn: I64,
-        hc_scale: I64,
-        hc_base: I64,
-        norm_w: I64,
-        pmix: I64,
-        x_out: I64,
-        post_out: I64,
-        comb_out: I64,
-    ):
-        args = unpack(
-            res_in,
-            res_out,
-            x_in,
-            post_in,
-            comb_in,
-            hc_fn,
-            hc_scale,
-            hc_base,
-            norm_w,
-            pmix,
-            x_out,
-            post_out,
-            comb_out,
-        )
-        gate_row(ctx(args), fx.block_idx.x)
-
-    @flyc.jit
-    def launch(
-        res_in: I64,
-        res_out: I64,
-        x_in: I64,
-        post_in: I64,
-        comb_in: I64,
-        hc_fn: I64,
-        hc_scale: I64,
-        hc_base: I64,
-        norm_w: I64,
-        pmix: I64,
-        x_out: I64,
-        post_out: I64,
-        comb_out: I64,
-        stream: fx.Stream = fx.Stream(None),
-    ):  # noqa: B008
-        _ = keyed
-        ptrs = (
-            res_in,
-            res_out,
-            x_in,
-            post_in,
-            comb_in,
-            hc_fn,
-            hc_scale,
-            hc_base,
-            norm_w,
-            pmix,
-            x_out,
-            post_out,
-            comb_out,
-        )
-        if const_expr(which != "gate"):
-            slice_kernel(*ptrs).launch(
-                grid=(tasks(s), 1, 1), block=(THREADS,), stream=stream
-            )
-        if const_expr(which != "slice"):
-            gate_kernel(*ptrs).launch(grid=(s, 1, 1), block=(THREADS,), stream=stream)
-
-    _BUILDS[key] = launch
-    return launch

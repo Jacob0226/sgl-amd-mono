@@ -3,12 +3,7 @@
 (``spec.SPEC`` hands its checks and build here): MTP verify steps of more than
 ``wide.NARROW`` rows run ``wide.Wide.backbone``; narrower steps run SGLang's forward.
 The wide KDA stage is SGLang's ReplaySSM ring verify, which the narrow launches'
-verify scratch excludes, so one server runs one of the two.
-
-HiCache: the launch reads the committed KDA state and writes only the verify window
-and the ring, as SGLang's verify does, and leaves the DSA KV and index cache to
-SGLang's attention; a verify step's batch has no HiCache load in flight (loads are
-an extend batch's, waited for before its draft)."""
+verify scratch excludes, so one server runs one of the two."""
 
 from __future__ import annotations
 

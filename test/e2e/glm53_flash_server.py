@@ -1,7 +1,6 @@
 """The GLM-5.3-Flash servers that the monokernel serving test launches: MI35x, TP4,
 decode steps, with ``MTP`` the NextN draft's verify steps, with ``BF16_STATE``
-a bf16 KDA state, with ``WIDE_MTP`` the wide verify launch, and with ``HICACHE``
-HiCache under it."""
+a bf16 KDA state, and with ``WIDE_MTP`` the wide verify launch."""
 
 import os
 
@@ -70,22 +69,4 @@ WIDE_MTP = [
     "--speculative-num-draft-tokens",
     "6",
     "--enable-linear-replayssm-spec",
-]
-# HiCache as the AgentX c64 recipe runs it (pages written to the host when evicted),
-# over a device KV pool of 32768 tokens that a test can fill to evict prefixes
-HICACHE = [
-    "--mamba-radix-cache-strategy",
-    "extra_buffer",
-    "--enable-hierarchical-cache",
-    "--hicache-write-policy",
-    "write_back",
-    "--hicache-io-backend",
-    "kernel",
-    "--hicache-mem-layout",
-    "page_first",
-    "--hicache-ratio",
-    "4",
-    "--max-total-tokens",
-    "32768",
-    "--enable-metrics",
 ]

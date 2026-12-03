@@ -28,7 +28,7 @@ from sgl_amd_mono.glm53_flash.gfx950.config import (
     TOP_K,
 )
 from sgl_amd_mono.glm53_flash.gfx950.kernel import top8
-from sgl_amd_mono.glm53_flash.gfx950.wide.m1a import Gemm
+from sgl_amd_mono.glm53_flash.gfx950.wide.tile_dma import Gemm
 
 # router [rows, 4096] x [288, 4096]^T: 64-column tiles (the last half empty), 16 K slices
 RGATE = {
@@ -68,7 +68,7 @@ def part_emit(parts, rows, sk, n0):
 
 
 @flyc.jit
-def route_row(tid, t, rows, ks, parts, bias, ids_out, w_out, logits, red, shared_w):
+def route_row(tid, t, rows, ks, parts, bias, ids_out, w_out, logits, red):
     """Row ``t`` (its partials complete): wave w sums K slices w, w + WAVES, .. of its
     lanes' candidates, wave 0 the waves in order (stored to ``logits`` [rows,
     N_EXPERTS] f32, for SGLang's own top-k), then the top-8."""
@@ -134,7 +134,7 @@ def route_row(tid, t, rows, ks, parts, bias, ids_out, w_out, logits, red, shared
             cache_modifier=CM_DEV,
         )
         bo.buffer_store(
-            sh.select(fx.Float32(shared_w), wt),
+            sh.select(fx.Float32(1.0), wt),
             rsrc(w_out, rows * MOE_SLOTS * 4),
             t * MOE_SLOTS + lane,
             mask=ok,

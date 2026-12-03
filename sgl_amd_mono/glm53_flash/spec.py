@@ -96,10 +96,6 @@ SGLANG_READS = {
         "linear_attn_decode_backend",
         "linear_attn_verify_backend",
         "enable_hisparse",
-        "enable_hierarchical_cache",
-        "enable_lmcache",
-        "enable_flexkv",
-        "disaggregation_decode_enable_offload_kvcache",
         "expert_distribution_recorder_mode",
         "watchdog_timeout",
     ),
@@ -293,16 +289,7 @@ _NARROW_ARGS = {
     "enable_linear_replayssm": (False,),
     # HiSparse maps the logical KV slots to device rows; the kernels write raw slots
     "enable_hisparse": (False,),
-    # the launches read and write the KV pool HiCache moves pages of, with no wait for
-    # its per-layer loads; the wide launch leaves the KV to SGLang
-    "enable_hierarchical_cache": (False,),
 }
-# KV offload other than HiCache, which neither launch is tested with
-_OTHER_KV_OFFLOAD = (
-    "enable_lmcache",
-    "enable_flexkv",
-    "disaggregation_decode_enable_offload_kvcache",
-)
 
 
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
@@ -310,14 +297,9 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         aiter_can_use_preshuffle_paged_mqa,
     )
 
-    reasons = [
-        f"KV offload other than HiCache ({arg})"
-        for arg in _OTHER_KV_OFFLOAD
-        if getattr(cfg, arg)
-    ]
     if cfg.enable_linear_replayssm_spec:
-        return reasons + wide_spec.config_disable_reasons(cfg, hf_config)
-    reasons += checkpoint_reasons(hf_config)
+        return wide_spec.config_disable_reasons(cfg, hf_config)
+    reasons = checkpoint_reasons(hf_config)
     reasons += [
         f"{arg} {getattr(cfg, arg)!r} is not one of {list(ok)}"
         for arg, ok in _NARROW_ARGS.items()
@@ -1011,8 +993,8 @@ SPEC = MonoSpec(
         )
     },
     # decode steps, or the target's verify steps of MTP (the NextN draft runs
-    # SGLang's forward); KV offload: HiCache on the wide launch only (config check)
-    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
+    # SGLang's forward)
+    features=frozenset({Feature.SPECULATIVE_DECODING}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),

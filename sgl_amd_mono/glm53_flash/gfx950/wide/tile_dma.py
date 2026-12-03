@@ -16,26 +16,30 @@ the 8 waves form a wm x wn grid of sub-tiles. With ks > 1 a task's partial goes
 out through ``emit`` / ``lin`` as in ``kimi_k31.gfx950.stages.tile_mma``.
 """
 
-import flydsl.compiler as flyc
 import flydsl.expr as fx
+import msgspec
 from flydsl._mlir import ir
 from flydsl.expr import const_expr, range_constexpr, rocdl
-from flydsl.expr.typing import Int64
 
 from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc, uniform
-from sgl_amd_mono.common.plan import THREADS, WAVES, kernel_sources, key_tuple
-from sgl_amd_mono.kimi_k31.gfx950.stages.tile import (
-    atomic_emit,
-    atomic_lin,
-    bf16_emit,
-    f32_emit,
-)
+from sgl_amd_mono.common.plan import THREADS, WAVES
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile_mma import _shuffle
-
-SOURCES = kernel_sources(__name__)
 
 STAGES = 4
 DMA_BYTES = 16
+
+
+class Gemm(msgspec.Struct, frozen=True):
+    """A GEMM's tiling: bm x bn tasks on a wm x wn wave grid, ks K slices, bk-wide K
+    steps in a ring of ``stages``."""
+
+    bm: int
+    bn: int
+    wm: int
+    wn: int
+    ks: int
+    bk: int
+    stages: int
 
 
 def lds_words(bm, bn, bk=128, stages=STAGES):
@@ -199,88 +203,3 @@ def dma_tile(
             row = m0 + wy * tm + t * 16 + lane % 16
             col = wx * tn + b * 16 + 4 * (lane // 16)
             emit(row, col, acc[t][b], None)
-
-
-_BUILDS: dict = {}
-
-
-def standalone(
-    m, n, k, bm=32, bn=128, wm=2, wn=4, ks=4, bk=128, stages=STAGES, mode="linbf"
-):
-    """Grid (n tiles, ks, m tiles): bf16 out[m, n] at ks = 1; with ks > 1 by
-    ``mode`` as in ``tile_mma.standalone`` (part / atom / atombf / lin / linbf)."""
-    keyed = key_tuple(locals(), SOURCES)
-    key = (m, n, k, bm, bn, wm, wn, ks, bk, stages, mode)
-    if key in _BUILDS:
-        return _BUILDS[key]
-    kt = k // ks
-    assert k % ks == 0 and kt % bk == 0
-    tn_, tm_ = (n + bn - 1) // bn, (m + bm - 1) // bm
-    words = stages * (bm + bn) * bk // 2
-
-    @fx.struct
-    class AbLds:
-        ab: fx.Array[fx.Int32, words, 16]
-
-    @fx.struct
-    class CLds:
-        c: fx.Array[fx.Float32, bm * (bn + 4), 16]
-
-    @fx.union
-    class Smem:
-        ab: AbLds
-        c: CLds
-
-    name = f"g53w_dma_m{m}_n{n}_k{k}_t{bm}x{bn}x{bk}x{stages}_w{wm}x{wn}_ks{ks}_{mode}"
-
-    @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
-    def dma_kernel(x: Int64, w: Int64, out: Int64):
-        tid = fx.thread_idx.x
-        n0 = fx.block_idx.x * bn
-        sk = fx.block_idx.y
-        m0 = fx.block_idx.z * bm
-        st = fx.SharedAllocator().allocate(Smem)
-        ab, cl = st.ab.peek().ab.ptr, st.c.peek().c.ptr
-        lin = None
-        if const_expr(ks == 1):
-            emit = bf16_emit(out, n, n0, m, n)
-        elif const_expr(mode == "part"):
-            emit = f32_emit(out + fx.Int64(sk) * (m * n * 4), n, n0, m, n)
-        elif const_expr(mode in ("atom", "atombf")):
-            emit = atomic_emit(out, n, n0, m, n, mode == "atombf")
-        else:
-            emit = None
-            lin = atomic_lin(out, n, n0, m, n, mode == "linbf")
-        dma_tile(
-            tid,
-            x,
-            k,
-            m,
-            m0,
-            w,
-            k,
-            n,
-            n0,
-            sk * kt,
-            kt,
-            bm,
-            bn,
-            wm,
-            wn,
-            ab,
-            emit,
-            bk,
-            stages,
-            lin,
-            cl,
-        )
-
-    @flyc.jit
-    def launch(x: Int64, w: Int64, out: Int64, stream: fx.Stream = fx.Stream(None)):  # noqa: B008
-        _ = keyed
-        dma_kernel(x, w, out).launch(
-            grid=(tn_, ks, tm_), block=(THREADS,), stream=stream
-        )
-
-    _BUILDS[key] = launch
-    return launch

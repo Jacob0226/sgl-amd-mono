@@ -210,8 +210,6 @@ def kda_head(c, n, hv, lds):
         )
 
     c["wait_proj"](n, hv)
-    if const_expr("stamp" in c):
-        c["stamp"](8)
     # every proj load goes out together: one round trip
     t = fx.min(lane % 16, TT - 1)
     xbs = [
@@ -256,8 +254,6 @@ def kda_head(c, n, hv, lds):
                     fx.Float32(fx.Float32(gacc[i]).to(fx.BFloat16)), dst + (t * KD + kk)
                 )
     gpu.barrier()
-    if const_expr("stamp" in c):
-        c["stamp"](9)
 
     # conv + silu, rounded to bf16 as the unfused path stores it
     qk, rk_bf = [], []
@@ -269,16 +265,12 @@ def kda_head(c, n, hv, lds):
         qk.append(fx.Float32(r))
         rk_bf.append(r)
         fx.ptr_store(fx.Float32(r), s_qk + (qk_row + tt * KD + ch))
-    if const_expr("stamp" in c):
-        c["stamp"](13)
     wvl = [wv[i] for i in range(4)]
     rawv_base = a["rawv"] + ring_c * fx.Int64(a["rawv_slot"]) * 2
     if has_v:
         for tt in range_constexpr(TT):
             r = _conv_silu(vw[tt : tt + 4], wvl)
             fx.ptr_store(fx.Float32(r), s_v + (tt * BVC + ch))
-    if const_expr("stamp" in c):
-        c["stamp"](14)
     g_base = a["ring_g"] + ring_c * fx.Int64(a["g_slot"]) * 4
     lb = fx.Float32(c["lower_bound"])
     if _uniform(th) < KD:
@@ -291,16 +283,12 @@ def kda_head(c, n, hv, lds):
     if is_k & (ch < TT):
         beta = fx.Float32(1.0) / (fx.Float32(1.0) + _tl_exp(-bb))
         fx.ptr_store(beta, s_beta + ch)
-    if const_expr("stamp" in c):
-        c["stamp"](15)
     # l2 norm sums of squares: waves 0-1 of a half hold the q rows, waves 2-3 the k rows
     ss = [_wave_sum(qk[tt] * qk[tt]) for tt in range(TT)]
     if th % 64 == 0:
         for tt in range_constexpr(TT):
             fx.ptr_store(ss[tt], s_ss + ((th // 64) * TT + tt))
     gpu.barrier()
-    if const_expr("stamp" in c):
-        c["stamp"](10)
 
     alive = h0 >= 0
     hsf = [
@@ -361,8 +349,6 @@ def kda_head(c, n, hv, lds):
                 fx.Float32(val.to(fx.BFloat16)), s_o + (ks * KD + v0 + cg + NCG * j)
             )
     gpu.barrier()
-    if const_expr("stamp" in c):
-        c["stamp"](11)
 
     # gated RMSNorm: wave tt = token tt
     core_out, out_cm, eps = rsrc(a["core_out"]), c.get("out_cm", 0), c["onorm_eps"]
@@ -428,8 +414,6 @@ def kda_head(c, n, hv, lds):
                         vw[tt + 1 + j], rsrc(iw_base), tt * iw_step + v_ch + j * iw_win
                     )
     gpu.barrier()
-    if const_expr("stamp" in c):
-        c["stamp"](12)
 
 
 # ---------------------------------------------------------------- standalone

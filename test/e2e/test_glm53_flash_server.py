@@ -9,8 +9,7 @@ layer, and the tail's logits against SGLang's, under SGLANG_AMD_MONO_CHECK; on a
 bf16 KDA state (``--mamba-ssm-dtype bfloat16``), MTP's GSM8K and accept length and
 the SGLANG_AMD_MONO_CHECK layers; with ReplaySSM's spec mode, MTP5 verify steps of 3 to 8
 requests (18 to 48 rows) on the wide launch (GSM8K and the accept length of those
-steps), and with HiCache under it, second turns on conversations loaded back from
-the host; the hidden states a covered step returns; and a
+steps); the hidden states a covered step returns; and a
 fault on one rank that stops the server before any token of the failed step is
 sent."""
 
@@ -27,7 +26,6 @@ from glm53_flash_server import (
     ARGS,
     BF16_STATE,
     ENV,
-    HICACHE,
     MODEL,
     MTP,
     WIDE_MTP,
@@ -296,100 +294,6 @@ class TestMonokernelWide(CustomTestCase):
         self.assertGreaterEqual(len(on_wide), 20)
         self.assertGreater(metrics["score"], GSM8K_BOUND)
         self.assertGreater(accept, WIDE_ACCEPT_BOUND)
-
-
-def _load_back_tokens() -> float:
-    """Tokens HiCache loaded from the host to the device since launch."""
-    body = requests.get(DEFAULT_URL_FOR_TEST + "/metrics", timeout=30).text
-    return sum(
-        float(line.rsplit(" ", 1)[1])
-        for line in body.splitlines()
-        if line.startswith("sglang:load_back_tokens_total")
-    )
-
-
-def _generate(input_ids, max_new_tokens):
-    """The outputs for the batch ``input_ids``, greedy."""
-    r = requests.post(
-        DEFAULT_URL_FOR_TEST + "/generate",
-        json={
-            "input_ids": input_ids,
-            "sampling_params": {"max_new_tokens": max_new_tokens, "temperature": 0},
-        },
-        timeout=600,
-    )
-    r.raise_for_status()
-    return r.json()
-
-
-class TestMonokernelWideHiCache(CustomTestCase):
-    # HiCache under the wide launch: verify steps of requests whose prefix (KV, index
-    # cache and KDA state) HiCache loaded back from the host
-    def test_second_turns_on_prefixes_loaded_back_from_the_host(self):
-        # 8 documents of about 3K tokens with a code and a keeper in the middle, 8
-        # at a time, so the verify steps run the wide launch; then prompts that fill
-        # the device pool, so the 8 first turns leave it; then each one's second
-        # turn, its tokens continued, so its prefix up to the KDA state checkpointed
-        # at the first turn's end is loaded back. A verify row that reads keys or a
-        # KDA state the load has not landed loses the keeper
-        from transformers import AutoTokenizer
-
-        tokenizer = AutoTokenizer.from_pretrained(MODEL, trust_remote_code=True)
-        para = "The river valley archive lists the flood height of every year. "
-        codes = [str(271828 + 104729 * i) for i in range(8)]
-        keepers = ["Quillon", "Marisol", "Teodric", "Ysolde"]
-        keepers += ["Bramwell", "Odalys", "Fenwick", "Calloway"]
-        docs = [
-            f"Archive {i}. "
-            + para * 110
-            + f"The vault code of archive {i} is {code}. "
-            + f"The keeper of archive {i} is {keeper}. "
-            + para * 110
-            + f"\n\nQuestion: What is the vault code of archive {i}? Then write a "
-            "short poem about the river.\nAnswer:"
-            for i, (code, keeper) in enumerate(zip(codes, keepers))
-        ]
-        first_ids = [tokenizer(doc).input_ids for doc in docs]
-        fillers = [tokenizer(f"Filler {j}. " + para * 230).input_ids for j in range(12)]
-        with (
-            tempfile.NamedTemporaryFile("w+", suffix=".out") as out,
-            tempfile.NamedTemporaryFile("w+", suffix=".err") as err,
-        ):
-            process = _launch(
-                extra_args=[*WIDE_MTP, *HICACHE, "--watchdog-timeout", "1200"],
-                log=(out, err),
-            )
-            try:
-                first = _generate(first_ids, 128)
-                for k in range(0, len(fillers), 4):
-                    _generate(fillers[k : k + 4], 1)
-                loaded = _load_back_tokens()
-                second_ids = [
-                    ids
-                    + o["output_ids"]
-                    + tokenizer(
-                        f"\n\nQuestion: Who keeps archive {i}?\nAnswer:",
-                        add_special_tokens=False,
-                    ).input_ids
-                    for i, (ids, o) in enumerate(zip(first_ids, first))
-                ]
-                second = _generate(second_ids, 32)
-                deadline = time.time() + 20
-                while _load_back_tokens() <= loaded and time.time() < deadline:
-                    time.sleep(0.5)
-                loaded = _load_back_tokens() - loaded
-            finally:
-                terminate_and_kill_process_tree(process)
-            err.seek(0)
-            out.seek(0)
-            log = err.read() + out.read()
-        codes_kept = [c in o["text"] for c, o in zip(codes, first)]
-        keepers_kept = [k in o["text"] for k, o in zip(keepers, second)]
-        print(f"{codes_kept=} {keepers_kept=} {loaded=:.0f}")
-        self.assertIn("[glm53 wide]", log)
-        self.assertGreater(loaded, 0)
-        self.assertTrue(all(codes_kept), [o["text"] for o in first])
-        self.assertTrue(all(keepers_kept), [o["text"] for o in second])
 
 
 def _lm_head() -> torch.Tensor:

@@ -158,10 +158,6 @@ def _cfg(**kw):
             "enable_linear_replayssm": False,
             "enable_linear_replayssm_spec": False,
             "enable_hisparse": False,
-            "enable_hierarchical_cache": False,
-            "enable_lmcache": False,
-            "enable_flexkv": False,
-            "disaggregation_decode_enable_offload_kvcache": False,
             "speculative_algorithm": None,
             "linear_attn_backend": "triton",
             "linear_attn_decode_backend": None,
@@ -181,7 +177,6 @@ def _dtypes(temporal=torch.float32, conv=torch.bfloat16):
         ("kv_cache_dtype", "fp8_e4m3"),
         ("enable_linear_replayssm", True),
         ("enable_hisparse", True),
-        ("enable_hierarchical_cache", True),
     ],
 )
 def test_the_narrow_launches_refuse_the_args_they_do_not_serve(monkeypatch, arg, value):

@@ -271,9 +271,7 @@ class Wide:
             self.state_bf16,
             True,
             stop,
-            shared_w=1.0,
             t1=t1,
-            moe_sort=stop == "route",
             body=body,
         )
 

@@ -29,19 +29,10 @@ def test_one_spec_serves_both_launches():
     assert wide.TP in flash.SPEC.devices["gfx950"].tp_sizes
     # the arg the two launches split on is checked by the spec, not required
     assert "enable_linear_replayssm_spec" not in flash.SPEC.requires.server_args
-    # HiCache: the config check takes it on the wide launch only
-    assert flash.Feature.KV_OFFLOAD in flash.SPEC.features
 
 
-def _cfg(topk=1, steps=5, draft=6, algorithm="EAGLE", **kw):
+def _cfg(topk=1, steps=5, draft=6, algorithm="EAGLE"):
     return SimpleNamespace(
-        **{
-            "enable_hierarchical_cache": False,
-            "enable_lmcache": False,
-            "enable_flexkv": False,
-            "disaggregation_decode_enable_offload_kvcache": False,
-            **kw,
-        },
         enable_linear_replayssm_spec=True,
         speculative_algorithm=algorithm,
         speculative_eagle_topk=topk,
@@ -72,25 +63,6 @@ def test_mtp5_on_either_state_dtype_is_served(monkeypatch, temporal):
     monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes(temporal))
     _flydsl(monkeypatch, True)
     assert flash.SPEC.config_disable_reasons(_cfg(), FLASH) == []
-
-
-@pytest.mark.parametrize(
-    "offload, ok",
-    [
-        ({"enable_hierarchical_cache": True}, True),
-        ({"enable_lmcache": True}, False),
-        ({"enable_flexkv": True}, False),
-        ({"disaggregation_decode_enable_offload_kvcache": True}, False),
-    ],
-)
-def test_hicache_is_the_kv_offload_served(monkeypatch, offload, ok):
-    import sglang.srt.configs.mamba_utils as mamba_utils
-
-    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", _dtypes())
-    _flydsl(monkeypatch, True)
-    reasons = flash.SPEC.config_disable_reasons(_cfg(**offload), FLASH)
-    assert (reasons == []) == ok, reasons
-    assert ok or "KV offload other than HiCache" in reasons[0], reasons
 
 
 @pytest.mark.parametrize(

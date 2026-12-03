@@ -35,6 +35,7 @@ from sgl_amd_mono.glm53_flash.gfx950.config import (  # noqa: E402
     TOP_K,
 )
 from sgl_amd_mono.glm53_flash.gfx950.wide import kda, layer, mhc  # noqa: E402
+from sgl_amd_mono.glm53_flash.gfx950.wide import sort as wsort  # noqa: E402
 
 HC = mhc.HC
 LB = -5.0
@@ -80,7 +81,10 @@ def run(a, reqs, rank, tp, dev, cpu):
 
     # per layer: its own KDA cache and outputs; layer 0's inputs are the step's
     layers = []
+    sly = wsort.layout(m)
     for _ in range(a.layers):
+        sbuf = torch.empty(sly["nbytes"], device=dev, dtype=torch.uint8)
+        wsort.init(sbuf, m)
         conv_st = rnd(slots, 3, 3 * P, scale=0.5, dt=torch.bfloat16, g=lg).transpose(
             1, 2
         )
@@ -108,6 +112,8 @@ def run(a, reqs, rank, tp, dev, cpu):
                 logits=z(m, N_EXPERTS),
                 moe=z(m, HIDDEN, dt=torch.bfloat16),
                 res_cur=z(m, HC, HIDDEN, dt=torch.bfloat16),
+                sbuf=sbuf,
+                moe_out=z(m, HIDDEN, dt=torch.bfloat16),
             )
         )
     r0 = rnd(m, HC, HIDDEN, dt=torch.bfloat16)
@@ -195,8 +201,8 @@ def run(a, reqs, rank, tp, dev, cpu):
                 peers.addresses.data_ptr(),
                 rank,
                 *ints,
-                0,
-                0,
+                ly["sbuf"].data_ptr(),
+                ly["moe_out"].data_ptr(),
                 m,
                 stream=stream(),
             )

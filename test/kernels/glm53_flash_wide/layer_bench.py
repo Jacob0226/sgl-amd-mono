@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 """Wide layer launch (``glm53_flash.gfx950.wide.layer``) on ``tp`` gfx950 GPUs against
-torch / the standalone stages:
+torch and the KDA task alone:
 
     R_in    (``--t1``) ``_mhc_post_torch`` of the rank-order sum of the MoE partials
             (bitwise); then the residual every check below uses
@@ -11,7 +11,7 @@ torch / the standalone stages:
     ids, w  top-8 of sigmoid(x_f @ W_r^T) + bias (torch, the launch's x_f): the picked
             set (near-ties excused), weights; every rank the same bits
 
-    torchrun --nproc-per-node 4 layer_bench.py [--reqs 3,6,16] [--stop fgate] [--time]
+    torchrun --nproc-per-node 4 layer_bench.py [--reqs 3,6,16] [--t1] [--no-body --stop agate|route] [--time]
 """
 
 import argparse
@@ -26,14 +26,17 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 sys.path.insert(0, os.path.join(os.path.dirname(HERE), "kimi_k31"))
 
-from mhc_bench import mhc_post_ref, mhc_pre_ref, rmsnorm_ref  # noqa: E402
 from tile_bench import bench  # noqa: E402
 
 from sgl_amd_mono.common.peer import PeerBuffer  # noqa: E402
 from sgl_amd_mono.glm53_flash.gfx950.config import (  # noqa: E402
+    EPS,
+    HC_EPS,
+    HC_POST_MULT,
     HIDDEN,
     MOE_SLOTS,
     N_EXPERTS,
+    SINKHORN_ITERS,
     TOP_K,
 )
 from sgl_amd_mono.glm53_flash.gfx950.wide import coll, kda, layer, mhc  # noqa: E402
@@ -43,6 +46,41 @@ HC = mhc.HC
 LB = -5.0
 ONORM_EPS = 1e-5
 NH, KD, P, NPROJ = kda.NH, kda.KD, kda.P, kda.NPROJ
+
+
+def mhc_pre_ref(residual, fn, hc_scale, hc_base):
+    """SGLang ``_mhc_pre_torch`` at GLM-5.3-Flash's constants, plus the layer's RMSNorm input."""
+    s, n, h = residual.shape
+    x_flat = residual.view(s, n * h).float()
+    rsqrt = torch.rsqrt(x_flat.square().mean(-1, keepdim=True) + EPS)
+    mixes = torch.nn.functional.linear(x_flat, fn) * rsqrt
+    pre = torch.sigmoid(mixes[:, :n] * hc_scale[0] + hc_base[:n]) + HC_EPS
+    post = HC_POST_MULT * torch.sigmoid(
+        mixes[:, n : 2 * n] * hc_scale[1] + hc_base[n : 2 * n]
+    )
+    comb = mixes[:, 2 * n :].view(s, n, n) * hc_scale[2] + hc_base[2 * n :].view(n, n)
+    comb = comb.softmax(-1) + HC_EPS
+    comb = comb / (comb.sum(-2, keepdim=True) + HC_EPS)
+    for _ in range(SINKHORN_ITERS - 1):
+        comb = comb / (comb.sum(-1, keepdim=True) + HC_EPS)
+        comb = comb / (comb.sum(-2, keepdim=True) + HC_EPS)
+    li = (pre.unsqueeze(-1) * residual.float()).sum(dim=1).to(residual.dtype)
+    return post, comb.reshape(s, n * n), li
+
+
+def rmsnorm_ref(x, w):
+    xf = x.float()
+    return (xf * torch.rsqrt(xf.square().mean(-1, keepdim=True) + EPS) * w.float()).to(
+        x.dtype
+    )
+
+
+def mhc_post_ref(x, residual, post, comb):
+    """SGLang ``_mhc_post_torch``."""
+    out = post.unsqueeze(-1) * x.unsqueeze(1) + (
+        comb.view(-1, HC, HC).unsqueeze(-1) * residual.unsqueeze(2)
+    ).sum(dim=1)
+    return out.type_as(x)
 
 
 def rel(a, b):
@@ -137,10 +175,7 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
         bool(sbf),
         True,
         a.stop,
-        trace=a.trace,
-        oneshot=m <= a.oneshot_rows,
         t1=a.t1,
-        moe_sort=a.sort,
         body=not a.no_body,
     )
     plan = launch.plan
@@ -286,59 +321,30 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
             for k in ("rawv", "rawk", "ring_g", "ring_beta", "iw")
         )
         errs["proj"] = rel(proj, (x_a.float() @ w_in.float().T).to(torch.bfloat16))
-    if a.stop != "kda" and not a.no_body:
-        offs, half = coll.layout(
-            m, plan["rb_o"], plan["oproj"].bn, tp, plan["oneshot"], plan["t1"]
-        )
+    if not a.no_body:
+        offs, half = coll.layout(m, plan["rb_o"], plan["oproj"].bn, tp, plan["t1"])
         par = (epoch[0].item() - 1) % 2
-        if plan["oneshot"]:
-            os_ = peers.bytes[par * half + offs["os"] :][: tp * m * HIDDEN * 2]
-            os_ = os_.view(torch.bfloat16).view(tp, m, HIDDEN).float()
-            o = os_[0]
-            for p_ in range(1, tp):
-                o = o + os_[p_]
-            o = o.to(torch.bfloat16)
-        else:
-            o = peers.bytes[par * half + offs["ag"] :][: m * HIDDEN * 2]
-            o = o.view(torch.bfloat16).view(m, HIDDEN).clone()
+        o = peers.bytes[par * half + offs["ag"] :][: m * HIDDEN * 2]
+        o = o.view(torch.bfloat16).view(m, HIDDEN).clone()
         cores, wos = gather(mine["core"]), gather(w_o)
         o_ref = sum(c.float() @ w.float().T for c, w in zip(cores, wos)).to(
             torch.bfloat16
         )
         errs["o"] = rel(o, o_ref)
         errs["o_ranks"] = max(float((t != o).any()) for t in gather(o))
-        if layer.STOPS.index(a.stop) >= 2:
-            r_ref = mhc_post_ref(o, r_attn, post_a, comb_a)
-            errs["R_mid"] = rel(res_mid, r_ref)
-            p_ref, c_ref, li_ref = mhc_pre_ref(
-                res_mid, ff["fn"], ff["scale"], ff["base"]
-            )
-            xr = rmsnorm_ref(li_ref, ff["norm"])
-            errs["x_f"] = rel(x_f, xr)
-            if errs["x_f"] > 1e-3 and rank == 0:
-                print(
-                    "x_f",
-                    x_f.float().norm().item(),
-                    "ref",
-                    xr.float().norm().item(),
-                    "x_a",
-                    x_a.float().norm().item(),
-                    "rows",
-                    x_f.float().norm(dim=1)[:4].tolist(),
-                    "x_a vs ref",
-                    rel(x_a, xr),
-                    flush=True,
-                )
-            errs["post_f"] = rel(post_f, p_ref)
-            errs["comb_f"] = rel(comb_f, c_ref)
-            errs["xf_ranks"] = max(float((t != x_f).any()) for t in gather(x_f))
-        if a.stop == "route":
-            errs.update(route_check(x_f, w_r, bias_r, ids, wts))
-            errs["logits"] = rel(logits, x_f.float() @ w_r.float().T)
-            errs["route_ranks"] = max(
-                float((t != ids).any()) for t in gather(ids)
-            ) + max(float((t != wts).any()) for t in gather(wts))
-    if a.sort and a.stop == "route":
+        r_ref = mhc_post_ref(o, r_attn, post_a, comb_a)
+        errs["R_mid"] = rel(res_mid, r_ref)
+        p_ref, c_ref, li_ref = mhc_pre_ref(res_mid, ff["fn"], ff["scale"], ff["base"])
+        errs["x_f"] = rel(x_f, rmsnorm_ref(li_ref, ff["norm"]))
+        errs["post_f"] = rel(post_f, p_ref)
+        errs["comb_f"] = rel(comb_f, c_ref)
+        errs["xf_ranks"] = max(float((t != x_f).any()) for t in gather(x_f))
+        errs.update(route_check(x_f, w_r, bias_r, ids, wts))
+        errs["logits"] = rel(logits, x_f.float() @ w_r.float().T)
+        errs["route_ranks"] = max(float((t != ids).any()) for t in gather(ids)) + max(
+            float((t != wts).any()) for t in gather(wts)
+        )
+    if a.stop == "route":
         bad = sort_check(sbuf, sly, ids, wts, m, m, moe_out)
         xa0 = x_a.clone()
         pad_bad = 0
@@ -362,7 +368,7 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
     torch.cuda.synchronize()
     errs["ep"] = epoch[0].item()
     line = (
-        f"rank {rank} reqs {reqs:2d} rows {m:3d} os {int(plan['oneshot'])} state {'bf16' if sbf else 'f32 '} "
+        f"rank {rank} reqs {reqs:2d} rows {m:3d} state {'bf16' if sbf else 'f32 '} "
         + "  ".join(
             f"{k} {v:.1e}" if isinstance(v, float) else f"{k} {v}"
             for k, v in errs.items()
@@ -372,46 +378,6 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
         dist.barrier(cpu)
         line += f"  layer {bench(lambda _w: go(), [None] * 4):6.1f} us"
     print(line, flush=True)
-    if a.trace:
-        from sgl_amd_mono.common.plan import BLOCKS
-        from sgl_amd_mono.glm53_flash.gfx950.wide.m1a import TRACE_POINTS
-
-        sc = layer.scratch_layout(m, tt, True)
-        acc = None
-        for _ in range(20):
-            go()
-            torch.cuda.synchronize()
-            tr = scratch[sc["trace"] :][: BLOCKS * TRACE_POINTS * 2].view(torch.int64)
-            tr = tr.view(BLOCKS, TRACE_POINTS).double()
-            tr = (tr - tr[:, 0].min()) / 100.0
-            acc = tr if acc is None else acc + tr
-        tr = acc / 20
-        names = [
-            "start",
-            "aseam",
-            "agate",
-            "inproj",
-            "kda",
-            "oproj",
-            "reduce",
-            "fseam",
-            "fgate",
-            "epoch",
-            "router",
-            "route",
-            "rwait",
-            "sort",
-        ]
-        for p_, nm in sorted(
-            enumerate(names), key=lambda x: {9: 99, 12: 10.5}.get(x[0], x[0])
-        ):
-            col = tr[:, p_]
-            col = col[(col > -1e5) & (col < 1e5)]
-            if col.numel() and rank == 0:
-                print(
-                    f"    {nm:>7}  median {col.median():6.2f}  max {col.max():6.2f} us",
-                    flush=True,
-                )
     peers.close()
     tol = {
         "R_in": 1e-6,
@@ -509,13 +475,10 @@ def main():
     ap.add_argument("--reqs", default="3,6,16")
     ap.add_argument("--tt", type=int, default=6)
     ap.add_argument("--state-bf16", default="1")
-    ap.add_argument("--stop", default="route", choices=layer.STOPS + ("agate",))
+    ap.add_argument("--stop", default="route", choices=layer.STOPS)
     ap.add_argument("--launches", type=int, default=10)
     ap.add_argument("--time", action="store_true")
-    ap.add_argument("--oneshot-rows", type=int, default=0)
     ap.add_argument("--t1", action="store_true")
-    ap.add_argument("--trace", action="store_true")
-    ap.add_argument("--sort", action="store_true")
     ap.add_argument(
         "--no-body",
         action="store_true",
