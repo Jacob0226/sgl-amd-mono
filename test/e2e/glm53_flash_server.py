@@ -5,6 +5,8 @@ a bf16 KDA state."""
 import os
 
 MODEL = os.environ.get("GLM_53_FLASH_MODEL_PATH", "amd/GLM-5.3-Flash-Quark-MXFP4")
+# fp8 with the block-FP8 checkpoint (zai-org/GLM-5.3-Flash) as the model path
+QUANTIZATION = os.environ.get("GLM_53_FLASH_QUANTIZATION", "quark")
 ENV = {"SGLANG_USE_AITER": "1", "AITER_ONLINE_TUNE": "0"}
 # The cookbook's MI355X high-throughput MXFP4 cell, except: a checkpoint whose shared
 # expert is MXFP4 (SGLang fuses it into the routed experts), EP 1 (the kernels shard
@@ -13,7 +15,7 @@ ENV = {"SGLANG_USE_AITER": "1", "AITER_ONLINE_TUNE": "0"}
 ARGS = [
     "--trust-remote-code",
     "--quantization",
-    "quark",
+    QUANTIZATION,
     "--tp-size",
     "4",
     "--ep-size",

@@ -3,7 +3,9 @@
 sgl-project/sglang#43949).
 
 Every layer is one launch for the whole decoder layer (``gfx950/kernel.py``); the
-dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. Layer 0 takes the
+dense layers 0 to 2 run the FP8 SwiGLU MLP in place of the MoE. It serves the Quark
+checkpoint (MXFP4 experts) or the block-FP8 one (FP8 experts with 128 x 128 scales);
+the rest of the layer is block FP8 in both. Layer 0 takes the
 step's tokens (SGLang's embedding is not run) and writes the step's tables. Between
 layers the forward hands on ``_Owed`` (x, residual, post, comb): the kernel owes
 each layer's FFN post to the next layer's seam. After the last layer the tail launch
@@ -317,11 +319,24 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
             "needs the index cache in AITER's preshuffled layout, which the kernels "
             "write; without AITER's preshuffle paged MQA, SGLang keeps it row-major"
         )
-    quant = (getattr(hf_config, "quantization_config", None) or {}).get("quant_method")
-    if quant != "quark":
+    qc = getattr(hf_config, "quantization_config", None) or {}
+    quant = qc.get("quant_method")
+    block = qc.get("weight_block_size")
+    if quant == "fp8" and (
+        block is None
+        or list(block) != [128, 128]
+        or qc.get("fmt", "e4m3") != "e4m3"
+        or qc.get("activation_scheme", "dynamic") != "dynamic"
+    ):
         reasons.append(
-            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention), got "
-            f"{quant!r}"
+            f"needs a block-FP8 checkpoint with 128 x 128 E4M3 blocks and dynamic "
+            f"activations, got weight_block_size {block!r}, fmt {qc.get('fmt')!r}, "
+            f"activation_scheme {qc.get('activation_scheme')!r}"
+        )
+    elif quant not in ("quark", "fp8"):
+        reasons.append(
+            f"needs a Quark checkpoint (MXFP4 experts, FP8 block-128 attention) or a "
+            f"block-FP8 one (128 x 128), got {quant!r}"
         )
     if importlib.util.find_spec("flydsl") is None:
         reasons.append("needs FlyDSL")
@@ -866,6 +881,13 @@ def _build(model, hf_config, ctx) -> _Built:
             "GLM-5.3-Flash monokernel: the dense MLPs' FP8 layouts differ between layers"
         )
     dense_sh = dense_formats.pop() if dense_formats else False
+    expert_formats = {weights[i][0].fp8 for i in layers if layers[i].kind != "dense"}
+    if len(expert_formats) > 1:
+        raise ValueError(
+            "GLM-5.3-Flash monokernel: the routed experts are FP8 in some layers and "
+            "MXFP4 in others"
+        )
+    expert_fp8 = expert_formats.pop() if expert_formats else False
     # layer 0 (from the tokens) has its own runtime; the other dense layers share one
     kinds = {"embed": [0]}
     for kind in ("dense", "kda", "dsa"):
@@ -928,6 +950,7 @@ def _build(model, hf_config, ctx) -> _Built:
                 tokens=kind == "embed",
                 verify=verify,
                 grouped=w >= GROUPED_FROM and kind not in ("dense", "embed"),
+                expert_fp8=expert_fp8 and kind not in ("dense", "embed"),
                 fault_site=fault_site,
                 fault_after=fault_after,
             )

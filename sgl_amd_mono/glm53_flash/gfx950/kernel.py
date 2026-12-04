@@ -20,6 +20,9 @@ for this rank's TP shard: with ``kda`` or ``dsa`` its attention first
          clamped SiLU -> mid MXFP8 quant -> expert down + route weighting
       -> MoE TP peer reduce -> x_out
 
+The experts' weights are MXFP4 or, with ``expert_fp8``, block FP8 (E4M3 with f32
+128 x 128 scales); either way their activations are MXFP8.
+
 Every stage is a list of tasks; task ``t`` of a stage runs on CTA
 ``(stage_base + t) % 256`` and every CTA walks the stages in order. There is
 no grid-wide barrier: dependencies only point to earlier stages and all CTAs
@@ -295,6 +298,9 @@ class FlashBuild(msgspec.Struct, frozen=True):
     # past ISEL_ONE_POOLS pools, else on one CTA; both select the same pools in the
     # same order
     select_ctas: bool = True
+    # the routed and shared experts as FP8 E4M3 in AITER's (16, 16) preshuffled
+    # layout with f32 128 x 128 block scales, else MXFP4 (AITER's A4W4 layout)
+    expert_fp8: bool = False
 
 
 def build_flash_kernel(key: FlashBuild):
@@ -348,6 +354,8 @@ def build_flash_kernel(key: FlashBuild):
     QKV8, QB8, O8 = key.qkv_fp8, key.qb_fp8, key.o_fp8
     QKV_SH, QB_SH, O_SH = key.qkv_shuffled, key.qb_shuffled, key.o_shuffled
     DENSE_SH = key.dense_shuffled
+    EXPERT_FP8 = key.expert_fp8
+    assert not EXPERT_FP8 or not (dense or head)
     whole = kda or dsa
     assert W <= guard.FLAG_WORDS
     if head:
@@ -361,6 +369,7 @@ def build_flash_kernel(key: FlashBuild):
                 ("g", GROUPED),
                 ("b", kda and key.state_bf16),
                 ("o", dsa and not key.select_ctas),
+                ("f", EXPERT_FP8),
             )
             if on
         }
@@ -946,6 +955,74 @@ def build_flash_kernel(key: FlashBuild):
                 b_word,
             )
 
+        def scaled_coef(coef, s):
+            """``coef`` (None, a factor, a (mask, factor) or a callable giving one)
+            times the f32 ``s``."""
+            if const_expr(coef is None):
+                return s
+            if const_expr(callable(coef)):
+                return lambda: scaled_coef(coef(), s)
+            if const_expr(isinstance(coef, tuple)):
+                mask, factor = coef
+                return (mask, s if factor is None else factor * s)
+            return coef * s
+
+        def unit_native_fp8(
+            w_rsrc, s_rsrc, rg, kc, K, b_word, b_scale_word, coef, ln, s_rg
+        ):
+            """128-K block ``kc`` of row group ``rg`` of an FP8 [rows, K] weight in
+            AITER's (16, 16) layout ([rows / 16, K / 32, 2, 16 rows, 16 bytes]) for the
+            scaled MFMA: lane group g holds the block's 16-byte K chunks g and 4 + g,
+            as ``lds_mxfp8`` reads the B row. The weight's E8M0 is 1; the f32 128 x 128
+            block scale of row group ``s_rg`` (that of the lane's output rows)
+            multiplies the product."""
+            g, r = ln // 16, ln % 16
+            byte = (rg * (K // 32) + kc * 4 + g // 2) * 512 + (g % 2) * 256 + r * 16
+            raw = [
+                fx.Vector(
+                    bo.buffer_load(
+                        w_rsrc, (byte + h * 1024) // 4, vec_width=4, dtype=T.i32
+                    )
+                )
+                for h in range(2)
+            ]
+            s = ld_f32(s_rsrc, (s_rg // 8) * (K // 128) + kc)
+            return ("native_fp8", (raw, b_scale_word), scaled_coef(coef, s), b_word)
+
+        def unit_expert(
+            w_rsrc,
+            s_rsrc,
+            rg,
+            kc,
+            K,
+            b_word,
+            b_scale_word,
+            coef=None,
+            ln=None,
+            scale=None,
+            s_rg=None,
+        ):
+            """An expert weight unit against the MXFP8 rows: FP8 (``s_rg``: the row
+            group of the lane's output rows, if not ``rg``) or MXFP4
+            (``unit_native_mxfp4``; ``scale``: its preloaded scale word)."""
+            ln = lane if ln is None else ln
+            if const_expr(EXPERT_FP8):
+                return unit_native_fp8(
+                    w_rsrc,
+                    s_rsrc,
+                    rg,
+                    kc,
+                    K,
+                    b_word,
+                    b_scale_word,
+                    coef,
+                    ln,
+                    rg if s_rg is None else s_rg,
+                )
+            return unit_native_mxfp4(
+                w_rsrc, s_rsrc, rg, kc, K, b_word, b_scale_word, coef, ln, scale
+            )
+
         def lds_mxfp8(chunk_word):
             """One scaled-MFMA B operand from a row-major 128-value MXFP8 tile."""
             words = [
@@ -999,6 +1076,30 @@ def build_flash_kernel(key: FlashBuild):
                                 0,
                                 scale_byte,
                                 weight_scale,
+                                0,
+                                activation_scale,
+                            ],
+                        )
+                    )
+                if const_expr(fmt == "native_fp8"):
+                    raw, activation_scale_word = wv
+                    activation_scale = lds_ld(misc, activation_scale_word).bitcast(
+                        fx.Int32
+                    )
+                    c = fx.Vector(
+                        rocdl.mfma_scale_f32_16x16x128_f8f6f4(
+                            T.vec(4, T.f32),
+                            [
+                                fx.Vector.from_elements(
+                                    [raw[h][e] for h in range(2) for e in range(4)],
+                                    fx.Int32,
+                                ),
+                                lds_mxfp8(bw),
+                                c,
+                                0,
+                                0,
+                                0,
+                                fx.Int32(127),
                                 0,
                                 activation_scale,
                             ],
@@ -4861,8 +4962,14 @@ def build_flash_kernel(key: FlashBuild):
                         lds_st(dnw, q, (lane == TOP_K).select(fx.Float32(1.0), w))
 
         # ===================== 3. expert up/gate + clamped SiLU
-        UG_W_BYTES = 2 * expert_inter * HIDDEN // 2
-        UG_S_BYTES = 2 * expert_inter * (HIDDEN // 32)
+        # one expert's bytes of a [rows, K] weight and of its scales: FP8 with f32
+        # 128 x 128 block scales, or MXFP4 with an E8M0 per 32
+        def expert_bytes(rows, k):
+            if const_expr(EXPERT_FP8):
+                return rows * k, (rows // 128) * (k // 128) * 4
+            return rows * k // 2, rows * (k // 32)
+
+        UG_W_BYTES, UG_S_BYTES = expert_bytes(2 * expert_inter, HIDDEN)
         UG8 = 8
         UG_KU = (HIDDEN // 128) // WAVES
         assert UG_KU == 4 and UG_RG == 4
@@ -4983,11 +5090,14 @@ def build_flash_kernel(key: FlashBuild):
                     h, d = divmod(rest, 2)
                     rgi, k = side * 2 + h, m * 2 + d
                     kc = wave * UG_KU + k
-                    if const_expr((side, m) not in scale_words):
-                        scale_words[(side, m)] = mxfp4_scale_word(
-                            rs, rgs[side * 2], kc - d, HIDDEN
-                        )
-                    return rgi, unit_native_mxfp4(
+                    scale = None
+                    if const_expr(not EXPERT_FP8):
+                        if const_expr((side, m) not in scale_words):
+                            scale_words[(side, m)] = mxfp4_scale_word(
+                                rs, rgs[side * 2], kc - d, HIDDEN
+                            )
+                        scale = (scale_words[(side, m)], 2 * d + h)
+                    return rgi, unit_expert(
                         rw,
                         rs,
                         rgs[rgi],
@@ -4997,7 +5107,7 @@ def build_flash_kernel(key: FlashBuild):
                         8 + col * XQ_GROUPS + kc * 4 + lane // 16,
                         None,
                         lane,
-                        (scale_words[(side, m)], 2 * d + h),
+                        scale,
                     )
 
                 units = [g_unit(q) for q in range(UG_RG * UG_KU)]
@@ -5071,8 +5181,7 @@ def build_flash_kernel(key: FlashBuild):
             N_HC = HIDDEN // HC
             MW = expert_inter // 4
             MB = expert_inter // 32
-            GDN_W_BYTES = HIDDEN * expert_inter // 2
-            GDN_S_BYTES = HIDDEN * MB
+            GDN_W_BYTES, GDN_S_BYTES = expert_bytes(HIDDEN, expert_inter)
             NWQ = UNIT_ROWS * MW // 2 // THREADS
             assert NWQ * THREADS * 2 == UNIT_ROWS * MW and UNIT_ROWS * MB <= THREADS
             lo, hi = cta_tasks("down", n_units * N_HC)
@@ -5094,13 +5203,13 @@ def build_flash_kernel(key: FlashBuild):
 
                 def d_unit(r, kc):
                     scale = None
-                    if const_expr(RGW % 2 == 0 and DN_NK % 2 == 0):
+                    if const_expr(not EXPERT_FP8 and RGW % 2 == 0 and DN_NK % 2 == 0):
                         if const_expr((r // 2, kc // 2) not in dn_words):
                             dn_words[(r // 2, kc // 2)] = mxfp4_scale_word(
                                 sb, rg0 + r - r % 2, kc - kc % 2, expert_inter
                             )
                         scale = (dn_words[(r // 2, kc // 2)], 2 * (kc % 2) + r % 2)
-                    return unit_native_mxfp4(
+                    return unit_expert(
                         wb,
                         sb,
                         rg0 + r,
@@ -5197,13 +5306,15 @@ def build_flash_kernel(key: FlashBuild):
         r_sh_s = bo.create_buffer_resource_from_addr(
             s_sh_ug, num_records_bytes=has_sh.select(fx.Int32(UG_S_BYTES), fx.Int32(0))
         )
+        # MFMA rows 0-7 are gate rows, 8-15 the same up rows
         w_rg = ((lane % 16) // 8) * (expert_inter // 16) + u // 2
         w_ln = (lane & -16) | ((u % 2) * 8 + lane % 8)
+        out_rg = ((lane // 16) // 2) * (expert_inter // 16) + u // 2
         bias_c = load_bias()
 
         def sh_units():
             return [
-                unit_native_mxfp4(
+                unit_expert(
                     r_sh,
                     r_sh_s,
                     w_rg,
@@ -5212,6 +5323,7 @@ def build_flash_kernel(key: FlashBuild):
                     n_sel() * XW + (wave * UG_KU + k) * 32,
                     8 + n_sel() * XQ_GROUPS + (wave * UG_KU + k) * 4 + lane // 16,
                     ln=w_ln,
+                    s_rg=out_rg,
                 )
                 for k in range(UG_KU)
             ]
@@ -5297,11 +5409,14 @@ def build_flash_kernel(key: FlashBuild):
                 rw = _rsrc(w_ug + fx.Int64(experts[i]) * fx.Int64(UG_W_BYTES))
                 rs = _rsrc(s_ug + fx.Int64(experts[i]) * fx.Int64(UG_S_BYTES))
                 kc = wave * UG_KU + k
-                if const_expr((i, side, m) not in scale_words):
-                    scale_words[(i, side, m)] = mxfp4_scale_word(
-                        rs, rgs[side * 2], kc - d, HIDDEN
-                    )
-                return rgi, unit_native_mxfp4(
+                scale = None
+                if const_expr(not EXPERT_FP8):
+                    if const_expr((i, side, m) not in scale_words):
+                        scale_words[(i, side, m)] = mxfp4_scale_word(
+                            rs, rgs[side * 2], kc - d, HIDDEN
+                        )
+                    scale = (scale_words[(i, side, m)], 2 * d + h)
+                return rgi, unit_expert(
                     rw,
                     rs,
                     rgs[rgi],
@@ -5311,7 +5426,7 @@ def build_flash_kernel(key: FlashBuild):
                     8 + col * XQ_GROUPS + kc * 4 + lane // 16,
                     None if UG_HALF == 1 else (lane % 16 == i, None),
                     lane,
-                    (scale_words[(i, side, m)], 2 * d + h),
+                    scale,
                 )
 
             accs = [[fx.Float32(0.0) for _ in range(4)] for _ in range(UG_RG)]
@@ -5394,8 +5509,7 @@ def build_flash_kernel(key: FlashBuild):
         DN_R = (DN_TILE + 15) // 16
         DN_WPR = WAVES // DN_R
         DN_BATCH = down_prefetch_batch(S)
-        DN_W_BYTES = HIDDEN * expert_inter // 2
-        DN_S_BYTES = HIDDEN * (expert_inter // 32)
+        DN_W_BYTES, DN_S_BYTES = expert_bytes(HIDDEN, expert_inter)
         DN_NKC = expert_inter // 64
         for t in range(start("down"), N_DN_TILES, G):
             t = fx.Int32(t)
@@ -5472,7 +5586,7 @@ def build_flash_kernel(key: FlashBuild):
                     )
 
                 scale = None
-                if const_expr(DN_UPW % 2 == 0):
+                if const_expr(not EXPERT_FP8 and DN_UPW % 2 == 0):
                     if const_expr(cc % 2 == 0):
                         dn_scales[cc // 2] = mxfp4_scale_word(
                             sb,
@@ -5482,7 +5596,7 @@ def build_flash_kernel(key: FlashBuild):
                             dn_ln,
                         ) >> (8 * ((dn_rg + gu) % 2))
                     scale = (dn_scales[cc // 2], 2 * (cc % 2))
-                return unit_native_mxfp4(
+                return unit_expert(
                     wb,
                     sb,
                     dn_rg + gu,

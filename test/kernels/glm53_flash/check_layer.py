@@ -19,7 +19,10 @@ replays the eager step bitwise; ``--verify L`` (``kda`` or ``dsa``): an MTP veri
 launch of L rows a request equals its tokens' L decode launches bitwise;
 ``--check-state-bf16`` (``kda``, ``dense`` or ``embed``, with or without
 ``--verify``): a launch on a bf16 recurrent state equals the f32 launch on the same
-values, its written state and verify scratch the f32 ones rounded to bf16."""
+values, its written state and verify scratch the f32 ones rounded to bf16.
+``--fp8-experts``: the experts block FP8 (as the zai-org checkpoint loads), else
+MXFP4; ``--check-moe`` (``ffn`` with ``--fp8-experts``): the MoE's output against an
+f32 MoE on the launch's own FFN input, slots and route weights."""
 
 import argparse
 import os
@@ -45,22 +48,45 @@ def _gen(seed: int, device) -> torch.Generator:
     return torch.Generator(device=device).manual_seed(seed)
 
 
-def ffn_weights(rank: int, tp: int, device):
+def _fp8_experts(g, E: int, rank: int, tp: int, device):
+    """Random block-FP8 experts as this rank's shard in SGLang's post-load AITER
+    layout (fp8.py ``Fp8MoEMethod``): w13 [E, 2 inter, HIDDEN] (its gate rows, then
+    its up rows) and w2 [E, HIDDEN, inter], (16, 16)-shuffled, with f32 128 x 128
+    block scales; each expert quantized from a bf16-like N(0, 0.02^2) matrix."""
+    from aiter.ops.shuffle import shuffle_weight
+
+    full, inter = GLOBAL_INTER, GLOBAL_INTER // tp
+    lo, hi = rank * inter, (rank + 1) * inter
+    b0, b1 = lo // 128, hi // 128
+    w13 = torch.empty(E, 2 * inter, HIDDEN, dtype=torch.float8_e4m3fn, device=device)
+    s13 = torch.empty(E, 2 * inter // 128, HIDDEN // 128, device=device)
+    w2 = torch.empty(E, HIDDEN, inter, dtype=torch.float8_e4m3fn, device=device)
+    s2 = torch.empty(E, HIDDEN // 128, inter // 128, device=device)
+    fb = full // 128
+    for e in range(E):
+        q, s = _fp8_block(
+            torch.randn(2 * full, HIDDEN, generator=g, device=device) * 0.02
+        )
+        w13[e] = torch.cat([q[lo:hi], q[full + lo : full + hi]])
+        s13[e] = torch.cat([s[b0:b1], s[fb + b0 : fb + b1]])
+        q, s = _fp8_block(torch.randn(HIDDEN, full, generator=g, device=device) * 0.02)
+        w2[e], s2[e] = q[:, lo:hi], s[:, b0:b1]
+    return shuffle_weight(w13, (16, 16)), s13, shuffle_weight(w2, (16, 16)), s2
+
+
+def ffn_weights(rank: int, tp: int, device, fp8: bool = False):
     """One MoE layer's random weights (every rank builds the same) as this rank's
-    shard in SGLang's post-load AITER A4W4 layout; the shared expert is slot 288."""
+    shard in SGLang's post-load layout: AITER A4W4, or block FP8 (``fp8``); the
+    shared expert is slot 288."""
     from aiter.ops.shuffle import shuffle_weight
     from aiter.utility.fp4_utils import e8m0_shuffle
-
-    from sgl_amd_mono.glm53_flash.gfx950.packing import (
-        pack_bf16,
-    )
-    from sgl_amd_mono.glm53_flash.gfx950.runner import (
-        FlashFfnWeights,
-    )
 
     g = _gen(0, device)
     E, full, inter = N_EXPERTS + 1, GLOBAL_INTER, GLOBAL_INTER // tp
     lo, hi = rank * inter, (rank + 1) * inter
+    if fp8:
+        w_ug, s_ug, w_dn, s_dn = _fp8_experts(g, E, rank, tp, device)
+        return _ffn(g, device, (w_ug, s_ug, w_dn, s_dn), fp8=True)
 
     def mxfp4(rows, k):
         q = torch.randint(0, 256, (E, rows, k // 2), generator=g, device=device)
@@ -85,6 +111,16 @@ def ffn_weights(rank: int, tp: int, device):
         q2[:, :, lo // 2 : hi // 2].contiguous().view(fp4), layout=(16, 16)
     ).view(torch.uint8)
     s_dn = scales(s2[:, :, lo // 32 : hi // 32])
+    return _ffn(g, device, (w_ug, s_ug, w_dn, s_dn))
+
+
+def _ffn(g, device, experts, fp8: bool = False):
+    """``FlashFfnWeights`` on the routed experts ``experts`` (w_ug, s_ug, w_dn,
+    s_dn; the shared expert their slot 288) and a random router and FFN mHC."""
+    from sgl_amd_mono.glm53_flash.gfx950.packing import pack_bf16
+    from sgl_amd_mono.glm53_flash.gfx950.runner import FlashFfnWeights
+
+    w_ug, s_ug, w_dn, s_dn = experts
     w_r = (torch.randn(N_EXPERTS, HIDDEN, generator=g, device=device) * 0.02).bfloat16()
     bias = (torch.rand(N_EXPERTS, generator=g, device=device) - 0.5) * 0.2
     return FlashFfnWeights(
@@ -102,6 +138,7 @@ def ffn_weights(rank: int, tp: int, device):
         hc_scale=torch.rand(3, generator=g, device=device) + 0.5,
         hc_base=torch.randn(N_MIX, generator=g, device=device) * 0.1,
         g_norm=(1 + 0.1 * torch.randn(HIDDEN, generator=g, device=device)).bfloat16(),
+        fp8=fp8,
     )
 
 
@@ -623,9 +660,14 @@ def check_routing(args, rank, tp, group, device) -> bool:
     from sgl_amd_mono.glm53_flash.gfx950.runner import FlashLayerOp, FlashRuntime
 
     key = FlashBuild(
-        rows=args.rows, tp=tp, launches_per_step=1, inter=GLOBAL_INTER // tp, stop=False
+        rows=args.rows,
+        tp=tp,
+        launches_per_step=1,
+        inter=GLOBAL_INTER // tp,
+        expert_fp8=args.fp8_experts,
+        stop=False,
     )
-    ffn, w_r = tie_router(ffn_weights(rank, tp, device), device)
+    ffn, w_r = tie_router(ffn_weights(rank, tp, device, args.fp8_experts), device)
     rt = FlashRuntime(key, rank, group, device)
     rt.set_deadline(args.deadline)
     op = FlashLayerOp(rt, ffn, 0)
@@ -900,6 +942,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
         tokens=kind == "embed",
         head=kind == "head",
         grouped=args.rows >= GROUPED_FROM and not dense and kind != "head",
+        expert_fp8=args.fp8_experts and not dense and kind != "head",
         stop=False,
     )
     rt = FlashRuntime(key, rank, group, device)
@@ -910,7 +953,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
         ops = [FlashHeadOp(rt, w, n) for n in range(layers)]
         return rt, [(op, {}) for op in ops], [], (x, res, post, comb)
     ffn = dense_weights(rank, tp, device, shuffled) if dense else None
-    ffn = ffn or ffn_weights(rank, tp, device)
+    ffn = ffn or ffn_weights(rank, tp, device, args.fp8_experts)
     attn = kda_weights(rank, tp, device) if kda else None
     attn = dsa_weights(rank, tp, device) if dsa else attn
     emb = embedding(rank, tp, device)[0] if kind == "embed" else None
@@ -1081,6 +1124,107 @@ def check_dense(args, rank, tp, group, device) -> bool:
     return ok
 
 
+def moe_slots(rt, rows: int):
+    """The launch's slots a row: expert ids [rows, 9] (slot 0 the shared expert)
+    and their route weights (f32, 1 for the shared expert)."""
+    from sgl_amd_mono.glm53_flash.gfx950.config import MOE_SLOTS
+
+    def words(name):
+        w = rt.scratch[rt.sc[name] :].view(torch.int32)[: 2 * rows * MOE_SLOTS : 2]
+        return w.contiguous().view(rows, MOE_SLOTS)
+
+    return words("sel"), words("prob").view(torch.float32)
+
+
+def _mxfp8(x):
+    """``x`` [..., K] through the launch's MXFP8 (E4M3 values, one E8M0 a 32: the
+    absolute maximum / 448 rounded up to a power of two), back in f32."""
+    from sgl_amd_mono.glm53_flash.gfx950.config import FP8_MAX
+
+    b = x.float().reshape(*x.shape[:-1], -1, 32)
+    bits = (b.abs().amax(-1, keepdim=True) / FP8_MAX).view(torch.int32)
+    e = ((bits >> 23) & 0xFF) + ((bits & 0x7FFFFF) != 0).int()
+    scale = (e.clamp(1, 254) << 23).view(torch.float32)
+    q = (b / scale).clamp(-FP8_MAX, FP8_MAX).to(torch.float8_e4m3fn).float()
+    return (q * scale).reshape(x.shape)
+
+
+def _expert_ref(a, w, e: int, quant: bool):
+    """One block-FP8 expert of this rank's shard in f32 on rows ``a``: the clamped
+    SwiGLU of gate | up, then down; with ``quant`` its input and mid through the
+    launch's MXFP8."""
+    from sgl_amd_mono.glm53_flash.gfx950.config import SWIGLU_LIMIT
+
+    q = _mxfp8 if quant else (lambda t: t)  # noqa: E731
+    gate, up = (q(a) @ _dequant(w.w_ug[e], w.s_ug[e], True).T).chunk(2, -1)
+    mid = torch.nn.functional.silu(gate.clamp(max=SWIGLU_LIMIT))
+    mid = mid * up.clamp(-SWIGLU_LIMIT, SWIGLU_LIMIT)
+    return q(mid) @ _dequant(w.w_dn[e], w.s_dn[e], True).T
+
+
+# the MoE output against an f32 MoE that quantizes its FFN input and mid as the
+# launch does, on the launch's FFN input, slots and route weights (``--check-moe``)
+MOE_X_VS_REF = 7.5e-3
+
+
+def check_moe(args, rank, tp, group, device) -> bool:
+    """A block-FP8 MoE launch (``--fp8-experts``) against an f32 MoE (dequantized
+    weights, the clamped SwiGLU, the input and mid through the launch's MXFP8) on the
+    launch's own FFN input, slots and route weights, summed over the ranks: within
+    ``MOE_X_VS_REF``. Also printed: the distance to the unquantized f32 MoE. With one
+    rank's routed down scales doubled, or the shared expert's up-row scales its
+    gate rows', the launch must fail it (negative controls)."""
+    import msgspec
+
+    from sgl_amd_mono.glm53_flash.gfx950.config import N_EXPERTS
+
+    if not args.fp8_experts:
+        print("--check-moe needs --fp8-experts", flush=True)
+        return False
+    torch.backends.cuda.matmul.allow_tf32 = False
+    valid = args.rows - args.pad_rows
+    results, plain = [], None
+    for control in (None, "down x2", "shared up scales"):
+        rt, launches, _, ins = build(args, "ffn", rank, tp, group, device)
+        op, kw = launches[0]
+        w = op.w
+        if control == "down x2" and rank == 0:
+            op.w = msgspec.structs.replace(w, s_dn=w.s_dn * 2)
+        if control == "shared up scales":
+            s = w.s_sh_ug.clone()
+            half = s.shape[0] // 2
+            s[half:] = s[:half]
+            op.w = msgspec.structs.replace(w, s_sh_ug=s)
+        out = op.launch(*ins, **kw)
+        rt.advance_step()
+        torch.cuda.synchronize()
+        a = ffn_input(rt, args.rows).float()
+        sel, prob = moe_slots(rt, args.rows)
+        assert bool((sel[:valid, 0] == N_EXPERTS).all())
+        refs = []
+        for quant in (True, False) if control is None else (True,):
+            x32 = torch.zeros(args.rows, HIDDEN, device=device)
+            for s in range(valid):
+                for k in range(sel.shape[1]):
+                    e = int(sel[s, k])
+                    x32[s] += prob[s, k] * _expert_ref(a[s : s + 1], w, e, quant)[0]
+            dist.all_reduce(x32)
+            refs.append(_rel(out[0][:valid], x32[:valid]))
+        results.append(refs[0])
+        if control is None:
+            plain = refs[1]
+        rt.close()
+    ok = results[0] <= MOE_X_VS_REF < min(results[1:])
+    print(
+        f"rank {rank}: MoE x vs the MXFP8-input f32 MoE rel {results[0]:.3e} (bound "
+        f"{MOE_X_VS_REF}; vs an unquantized f32 MoE {plain:.3e}); one rank's down "
+        f"scales x2: {results[1]:.3e}, the shared expert's up rows on its gate rows' "
+        f"scales: {results[2]:.3e} (caught {min(results[1:]) > MOE_X_VS_REF})",
+        flush=True,
+    )
+    return ok
+
+
 def check_embed(args, rank, tp, group, device) -> bool:
     """The launch from the step's tokens against the dense launch on the gathered
     embedding rows (x = the row on every rank; post 1, comb 0, residual 0) on the same
@@ -1227,6 +1371,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
             max_pools=0 if kda else args.max_pools,
             verify=verify,
             grouped=rows >= GROUPED_FROM,
+            expert_fp8=args.fp8_experts,
             stop=False,
         )
         rt = FlashRuntime(key, rank, group, device)
@@ -1234,7 +1379,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
         return rt
 
     vrt, drt = runtime(W, L), runtime(DW, 1)
-    ffn = ffn_weights(rank, tp, device)
+    ffn = ffn_weights(rank, tp, device, args.fp8_experts)
     attn = kda_weights(rank, tp, device) if kda else dsa_weights(rank, tp, device)
     a = {"kda": attn} if kda else {"dsa": attn}
     vop, dop = FlashLayerOp(vrt, ffn, 0, **a), FlashLayerOp(drt, ffn, 0, **a)
@@ -1555,6 +1700,12 @@ def main() -> int:
         help="with --check-keys: the pool select on slices equals the one-CTA one",
     )
     ap.add_argument("--check-dense", action="store_true")
+    ap.add_argument(
+        "--fp8-experts",
+        action="store_true",
+        help="the routed and shared experts in block FP8 (else MXFP4)",
+    )
+    ap.add_argument("--check-moe", action="store_true")
     ap.add_argument("--check-embed", action="store_true")
     ap.add_argument("--check-head", action="store_true")
     ap.add_argument("--replays", type=int, default=0, help="graph replays of a step")
@@ -1586,6 +1737,7 @@ def main() -> int:
         (args.check_routing, check_routing),
         (args.check_keys, check_keys),
         (args.check_dense, check_dense),
+        (args.check_moe, check_moe),
         (args.check_embed, check_embed),
         (args.check_head, check_head),
         (args.check_state_bf16, check_state_bf16),

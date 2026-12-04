@@ -2,7 +2,8 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 # Adapted from vllm-project/vllm at ca328e297b (Apache-2.0):
 # vllm/models/glm5next/amd/ops/mono/config.py
-"""GLM-5.3-Flash monokernel geometry (``amd/GLM-5.3-Flash-Quark-MXFP4``)."""
+"""GLM-5.3-Flash monokernel geometry (``amd/GLM-5.3-Flash-Quark-MXFP4`` and the
+block-FP8 ``zai-org/GLM-5.3-Flash``)."""
 
 import msgspec
 

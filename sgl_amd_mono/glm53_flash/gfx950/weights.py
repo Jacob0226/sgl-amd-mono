@@ -97,6 +97,11 @@ SGLANG_READS = {
         "aiter_bpreshuffled",
         "is_shuffled",
         "weight_scale_inv",
+        "_aiter_gate_up_interleaved",
+        "w13_weight",
+        "w13_weight_scale_inv",
+        "w2_weight",
+        "w2_weight_scale_inv",
     ),
     "srt/layers/quantization/fp8_hip.py": ("mxfp8_native_ready",),
     "srt/layers/quantization/quark/schemes/quark_w4a4_mxfp4_moe.py": (
@@ -129,11 +134,31 @@ def _bytes(name: str, t: torch.Tensor, shape: tuple) -> torch.Tensor:
     return t.view(torch.uint8)
 
 
+def experts_fp8(layer) -> bool:
+    """The layer's routed experts are block FP8 (else MXFP4)."""
+    return layer.mlp.experts.w13_weight.dtype == torch.float8_e4m3fn
+
+
 def experts_reason(layer) -> Optional[str]:
-    """Why the layer's routed experts are not in the layout the launch reads, or None.
-    It reads AITER's A4W4 layout: (16, 16)-shuffled MXFP4 gate rows, then up rows,
-    and 3-D e8m0_shuffle scales (the GU-interleaved A16W4 layout keeps them 2-D)."""
+    """Why the layer's routed experts are not in a layout the launch reads, or None.
+    It reads block FP8 as SGLang's AITER MoE keeps it ((16, 16)-shuffled E4M3, gate
+    rows, then up rows, f32 128 x 128 block scales), or AITER's A4W4 layout:
+    (16, 16)-shuffled MXFP4 gate rows, then up rows, and 3-D e8m0_shuffle scales
+    (the GU-interleaved A16W4 layout keeps them 2-D)."""
     experts = layer.mlp.experts
+    if experts_fp8(layer):
+        if not (
+            getattr(experts.w13_weight, "is_shuffled", False)
+            and getattr(experts.w2_weight, "is_shuffled", False)
+        ):
+            return "needs the FP8 experts in AITER's shuffled layout"
+        if getattr(experts, "_aiter_gate_up_interleaved", False):
+            return (
+                "needs the FP8 experts as gate rows, then up rows, not GU-interleaved"
+            )
+        if experts.w13_weight_scale_inv.dtype != torch.float32:
+            return "needs the FP8 experts with f32 128 x 128 block scales"
+        return None
     w13, s13 = experts.w13_weight, experts.w13_weight_scale
     if not getattr(w13, "is_shuffled", False):
         return "needs the MXFP4 experts in AITER's shuffled layout"
@@ -165,6 +190,28 @@ def _mxfp4_rows(name: str, linear, rows: int, k: int):
     return w.view(torch.uint8).contiguous(), sc.view(torch.uint8).contiguous()
 
 
+def _shared_expert_fp8(layer, i: int, inter: int, copies: dict):
+    """The block-FP8 shared expert of an unfused layer: its gate | up [2 inter,
+    HIDDEN] and down [HIDDEN, inter] are one expert's tensors as they are, in
+    AITER's (16, 16) layout (a shuffled copy if SGLang keeps them row-major)."""
+    shared = layer.mlp.shared_experts
+    out = []
+    for name, linear, rows, k in (
+        ("gate_up_proj", shared.gate_up_proj, 2 * inter, HIDDEN),
+        ("down_proj", shared.down_proj, HIDDEN, inter),
+    ):
+        w, sc, shuffled = _proj(f"shared_experts.{name}", linear, rows, k)
+        if sc is None:
+            raise ValueError(f"needs shared_experts.{name} as block FP8, got bf16")
+        if not shuffled:
+            from aiter.ops.shuffle import shuffle_weight
+
+            w = shuffle_weight(w, (16, 16))
+            copies["shared expert shuffled", i, name] = w
+        out += [w, sc]
+    return tuple(out)
+
+
 def _shared_expert(layer, i: int, inter: int, copies: dict):
     """The shared expert of an unfused layer (SGLang fuses it only at TP4 and TP8),
     packed once as one expert of AITER's MoE layout."""
@@ -181,7 +228,8 @@ def _shared_expert(layer, i: int, inter: int, copies: dict):
 
 def layer_weights(layer, i: int, inter: int, copies: dict):
     """The MoE side: the routed experts as stored, the router packed once and its
-    bias in f32, and the shared expert as the fused expert slot or a packed copy."""
+    bias in f32, and the shared expert as the fused expert slot, as stored (FP8) or a
+    packed copy (MXFP4)."""
     from .packing import pack_bf16
     from .runner import FlashFfnWeights
 
@@ -191,14 +239,36 @@ def layer_weights(layer, i: int, inter: int, copies: dict):
     mlp, experts = layer.mlp, layer.mlp.experts
     fused = mlp.num_fused_shared_experts > 0
     E = N_EXPERTS + 1 if fused else N_EXPERTS
-    w_ug = _bytes("w13_weight", experts.w13_weight, (E, 2 * inter, HIDDEN // 2))
-    s_ug = _bytes(
-        "w13_weight_scale", experts.w13_weight_scale, (E, 2 * inter, HIDDEN // 32)
-    )
-    w_dn = _bytes("w2_weight", experts.w2_weight, (E, HIDDEN, inter // 2))
-    s_dn = _bytes("w2_weight_scale", experts.w2_weight_scale, (E, HIDDEN, inter // 32))
+    fp8 = experts_fp8(layer)
+    if fp8:
+        e4m3, f32 = (torch.float8_e4m3fn,), (torch.float32,)
+        w_ug = _need("w13_weight", experts.w13_weight, (E, 2 * inter, HIDDEN), e4m3)
+        s_ug = _need(
+            "w13_weight_scale_inv",
+            experts.w13_weight_scale_inv,
+            (E, 2 * inter // 128, HIDDEN // 128),
+            f32,
+        )
+        w_dn = _need("w2_weight", experts.w2_weight, (E, HIDDEN, inter), e4m3)
+        s_dn = _need(
+            "w2_weight_scale_inv",
+            experts.w2_weight_scale_inv,
+            (E, HIDDEN // 128, inter // 128),
+            f32,
+        )
+    else:
+        w_ug = _bytes("w13_weight", experts.w13_weight, (E, 2 * inter, HIDDEN // 2))
+        s_ug = _bytes(
+            "w13_weight_scale", experts.w13_weight_scale, (E, 2 * inter, HIDDEN // 32)
+        )
+        w_dn = _bytes("w2_weight", experts.w2_weight, (E, HIDDEN, inter // 2))
+        s_dn = _bytes(
+            "w2_weight_scale", experts.w2_weight_scale, (E, HIDDEN, inter // 32)
+        )
     if fused:
         shared = (w_ug[N_EXPERTS], s_ug[N_EXPERTS], w_dn[N_EXPERTS], s_dn[N_EXPERTS])
+    elif fp8:
+        shared = _shared_expert_fp8(layer, i, inter, copies)
     else:
         shared = _shared_expert(layer, i, inter, copies)
     gate = _need(
@@ -243,6 +313,7 @@ def layer_weights(layer, i: int, inter: int, copies: dict):
             (HIDDEN,),
             (torch.bfloat16,),
         ),
+        fp8=fp8,
     )
 
 
