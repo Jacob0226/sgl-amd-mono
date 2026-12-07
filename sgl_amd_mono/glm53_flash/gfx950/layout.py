@@ -70,6 +70,12 @@ QB_TILE = 32
 UK_TILE = 128
 UV_TILE = 64
 POOLS_PER_TASK = 256
+
+
+def fp8_kv_upper_pair_lane(lane):
+    """Lane holding the high fp8 pair when packing four consecutive E4M3 values
+    into one i32 (same as glm53's atom FP8 MLA store)."""
+    return (lane & -4) + 2
 # a row attends to its 2048 selected pool tokens plus the tail past its last complete
 # pool (up to KPOOL - 1 tokens), as SGLang's top-k appends it; a row of at most
 # MAX_KEYS tokens attends to every token

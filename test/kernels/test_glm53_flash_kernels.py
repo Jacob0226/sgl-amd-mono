@@ -192,14 +192,36 @@ class TestMonoGlm53FlashKernels(CustomTestCase):
         fp8 = "--fp8-experts"
         self._check("--kind", "ffn", fp8, "--check-moe", widths=(2, 4, 8, 16))
         for kind in ("kda", "dsa"):
+            extra = (fp8, "--fp8-kv") if kind == "dsa" else (fp8,)
             self._check(
-                "--kind", kind, "--rows", "4", "--pad-rows", "1", "--writes", fp8
+                "--kind", kind, "--rows", "4", "--pad-rows", "1", "--writes", *extra
             )
         for kind, rows, verify in (("kda", 4, 4), ("kda", 16, 4), ("dsa", 8, 6)):
             args = ["--kind", kind, "--rows", str(rows), "--verify", str(verify), fp8]
+            if kind == "dsa":
+                args.append("--fp8-kv")
             for tp in (2, 4, 8):
                 if tp > 2 or rows <= 4:
                     self._run(tp, *args)
+
+    def test_fp8_kv_cache(self):
+        # HIP raw E4M3 MLA cache (same layout TileLang / AITER DSA use): writes,
+        # MTP verify, and long-context loads
+        kv = "--fp8-kv"
+        self._check("--kind", "dsa", "--rows", "4", "--pad-rows", "1", "--writes", kv)
+        for rows, verify in ((4, 4), (8, 6)):
+            for tp in (2, 4, 8):
+                if tp > 2 or rows <= 4:
+                    self._run(
+                        tp,
+                        "--kind",
+                        "dsa",
+                        "--rows",
+                        str(rows),
+                        "--verify",
+                        str(verify),
+                        kv,
+                    )
 
 
 if __name__ == "__main__":

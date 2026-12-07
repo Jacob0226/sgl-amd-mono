@@ -763,10 +763,16 @@ class _Built:
         ):
             return
         reasons = []
-        if kv.dtype != torch.bfloat16 or kv.shape[1] < 512 or kv.stride(1) != 1:
+        # HIP TileLang / AITER / Triton: raw per-tensor E4M3 [slots, 512], no scales;
+        # bf16 is the same layout at 2 bytes a value
+        if (
+            kv.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
+            or kv.shape[1] < 512
+            or kv.stride(1) != 1
+        ):
             reasons.append(
-                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, needs bf16 "
-                "[slots, >= 512] with unit stride"
+                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, needs bf16 or "
+                "fp8_e4m3 [slots, >= 512] with unit stride"
             )
         if (
             idx.dtype != torch.uint8
@@ -813,7 +819,12 @@ def _deadline(key, deadline_s: float, longest_s: int) -> float:
 
 
 def _build(model, hf_config, ctx) -> _Built:
-    from sglang.srt.runtime_context import get_parallel, get_spec, process_model_config
+    from sglang.srt.runtime_context import (
+        get_model,
+        get_parallel,
+        get_spec,
+        process_model_config,
+    )
 
     from sgl_amd_mono.common import guard
     from sgl_amd_mono.glm53_flash.gfx950.config import (
@@ -908,6 +919,7 @@ def _build(model, hf_config, ctx) -> _Built:
         else 1
     )
     state_bf16 = _state_dtypes().temporal == torch.bfloat16
+    kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
     runtimes, heads = {}, {}
     cap = TP_MAX_ROWS.get(tp, max(WIDTHS))
     widths = sorted({_width(r) for r in ctx.widths if r <= cap})
@@ -951,6 +963,7 @@ def _build(model, hf_config, ctx) -> _Built:
                 verify=verify,
                 grouped=w >= GROUPED_FROM and kind not in ("dense", "embed"),
                 expert_fp8=expert_fp8 and kind not in ("dense", "embed"),
+                kv_fp8=kv_fp8 and kind == "dsa",
                 fault_site=fault_site,
                 fault_after=fault_after,
             )
@@ -998,7 +1011,7 @@ SPEC = MonoSpec(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),
         server_args={
-            "kv_cache_dtype": frozenset({"auto", "bfloat16"}),
+            "kv_cache_dtype": frozenset({"auto", "bfloat16", "fp8_e4m3"}),
             "moe_runner_backend": frozenset({"auto", "aiter"}),
             # the launch updates the KDA state in place; ReplaySSM defers it to a ring
             "enable_linear_replayssm": frozenset({False}),

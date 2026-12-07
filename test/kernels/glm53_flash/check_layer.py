@@ -22,7 +22,8 @@ launch of L rows a request equals its tokens' L decode launches bitwise;
 values, its written state and verify scratch the f32 ones rounded to bf16.
 ``--fp8-experts``: the experts block FP8 (as the zai-org checkpoint loads), else
 MXFP4; ``--check-moe`` (``ffn`` with ``--fp8-experts``): the MoE's output against an
-f32 MoE on the launch's own FFN input, slots and route weights."""
+f32 MoE on the launch's own FFN input, slots and route weights; ``--fp8-kv``: the
+MLA latent cache as raw per-tensor E4M3 (HIP TileLang / AITER layout), else bf16."""
 
 import argparse
 import os
@@ -277,10 +278,10 @@ MAX_LEN = 8192
 LENS = (4100, 1500, 2050, 7000, 2049, 64, 3333)
 
 
-def dsa_caches(rows: int, device, lens=None):
+def dsa_caches(rows: int, device, lens=None, fp8_kv: bool = False):
     """SGLang's DSA caches for ``rows`` requests of up to MAX_LEN tokens (256-token
     pages; page 0 is the padding page), its 64-token page table and the step's row
-    table."""
+    table. ``fp8_kv``: MLA latent as raw per-tensor E4M3, else bf16."""
     from sgl_amd_mono.glm53_flash.gfx950.config import (
         INDEX_DIM,
         KPOOL,
@@ -302,6 +303,8 @@ def dsa_caches(rows: int, device, lens=None):
     per = MAX_LEN // 256
     pages = 1 + rows * per
     kv = torch.randn(pages * 256, KV_LORA, generator=g, device=device).bfloat16()
+    if fp8_kv:
+        kv = kv.to(torch.float8_e4m3fn)
     idx = torch.zeros(pages, 64 * (INDEX_DIM + 4), dtype=torch.uint8, device=device)
     off = torch.arange(64, device=device)[:, None]
     d = torch.arange(INDEX_DIM, device=device)[None, :]
@@ -527,12 +530,13 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
         inter=GLOBAL_INTER // tp,
         dsa=True,
         max_pools=args.max_pools,
+        kv_fp8=args.fp8_kv,
         stop=False,
     )
     ffn, w = ffn_weights(rank, tp, device), dsa_weights(rank, tp, device)
     x, res, post, comb = layer_inputs(args.rows, device)
     lens = [int(v) for v in args.lens.split(",")] if args.lens else None
-    caches, table, pt = dsa_caches(args.rows, device, lens)
+    caches, table, pt = dsa_caches(args.rows, device, lens, args.fp8_kv)
     results = []
     for k, weights in (
         (key, w),
@@ -738,6 +742,7 @@ def check_keys(args, rank, tp, group, device) -> bool:
         inter=GLOBAL_INTER // tp,
         dsa=True,
         max_pools=args.max_pools,
+        kv_fp8=args.fp8_kv,
         stop=False,
     )
     rt = FlashRuntime(key, rank, group, device)
@@ -746,7 +751,7 @@ def check_keys(args, rank, tp, group, device) -> bool:
         rt, ffn_weights(rank, tp, device), 0, dsa=dsa_weights(rank, tp, device)
     )
     x, res, post, comb = layer_inputs(rows, device)
-    caches, table, pt = dsa_caches(rows, device, key_lens)
+    caches, table, pt = dsa_caches(rows, device, key_lens, args.fp8_kv)
 
     def run(kv):
         c = replace(
@@ -838,8 +843,8 @@ def check_keys(args, rank, tp, group, device) -> bool:
         kv = caches.kv_cache.clone()
         for t in victims:
             kv[kv_slot(pt, r, t)] = (
-                30 * torch.randn(kv.shape[1], generator=g, device=device).bfloat16()
-            )
+                30 * torch.randn(kv.shape[1], generator=g, device=device)
+            ).to(kv.dtype)
         moved = not torch.equal(run(kv)[0][r], base[r])
         print(
             f"rank {rank} row {r}: perturbing tokens {victims} changes the row {moved}",
@@ -850,8 +855,8 @@ def check_keys(args, rank, tp, group, device) -> bool:
             kv = caches.kv_cache.clone()
             for t in range(spare, spare + KPOOL):
                 kv[kv_slot(pt, r, t)] = (
-                    30 * torch.randn(kv.shape[1], generator=g, device=device).bfloat16()
-                )
+                    30 * torch.randn(kv.shape[1], generator=g, device=device)
+                ).to(kv.dtype)
             still = torch.equal(run(kv)[0][r], base[r])
             print(
                 f"rank {rank} row {r}: perturbing unselected pool {spare // KPOOL} "
@@ -943,6 +948,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
         head=kind == "head",
         grouped=args.rows >= GROUPED_FROM and not dense and kind != "head",
         expert_fp8=args.fp8_experts and not dense and kind != "head",
+        kv_fp8=args.fp8_kv and dsa,
         stop=False,
     )
     rt = FlashRuntime(key, rank, group, device)
@@ -990,7 +996,7 @@ def build(args, kind, rank, tp, group, device, layers=1, shuffled=False):
             lens = [int(v) for v in args.lens.split(",")] if args.lens else list(LENS)
             # the valid rows past the given lengths: SGLang's padding (slot 0)
             lens = lens[:valid] + [0] * (args.rows - min(valid, len(lens)))
-            caches, table, pt = dsa_caches(args.rows, device, lens)
+            caches, table, pt = dsa_caches(args.rows, device, lens, args.fp8_kv)
             # SGLang's page table has the step's rows; the width's pad rows read row 0
             pt = pt[:valid].clone()
             table[valid:, ROW_BT] = 0
@@ -1372,6 +1378,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
             verify=verify,
             grouped=rows >= GROUPED_FROM,
             expert_fp8=args.fp8_experts,
+            kv_fp8=args.fp8_kv and not kda,
             stop=False,
         )
         rt = FlashRuntime(key, rank, group, device)
@@ -1455,7 +1462,7 @@ def check_verify(args, rank, tp, group, device) -> bool:
 
     lens = [int(v) for v in args.lens.split(",")] if args.lens else list(LENS)
     lens = (lens * R)[:R]
-    caches, _, pt = dsa_caches(R, device, lens)
+    caches, _, pt = dsa_caches(R, device, lens, args.fp8_kv)
     ring = 4 + L
     g = _gen(11, device)
     tails = [
@@ -1704,6 +1711,11 @@ def main() -> int:
         "--fp8-experts",
         action="store_true",
         help="the routed and shared experts in block FP8 (else MXFP4)",
+    )
+    ap.add_argument(
+        "--fp8-kv",
+        action="store_true",
+        help="MLA latent cache as raw per-tensor E4M3 (else bf16)",
     )
     ap.add_argument("--check-moe", action="store_true")
     ap.add_argument("--check-embed", action="store_true")

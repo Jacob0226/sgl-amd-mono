@@ -55,6 +55,7 @@ from sgl_amd_mono.common.ops import (
     div_rn,
     fp8_pack4,
 )
+from sgl_amd_mono.common.ops import fp8_roundtrip as _fp8_roundtrip
 from sgl_amd_mono.common.ops import fp8_to_bf16x8 as _fp8_to_bf16x8
 from sgl_amd_mono.common.ops import fresh as fresh_i32
 from sgl_amd_mono.common.ops import hw_exp as _exp
@@ -153,6 +154,7 @@ from .layout import (
     dn_tile,
     down_prefetch_batch,
     down_x_words,
+    fp8_kv_upper_pair_lane,
     grouped_units_max,
     isel_slices,
     layout,
@@ -301,6 +303,9 @@ class FlashBuild(msgspec.Struct, frozen=True):
     # the routed and shared experts as FP8 E4M3 in AITER's (16, 16) preshuffled
     # layout with f32 128 x 128 block scales, else MXFP4 (AITER's A4W4 layout)
     expert_fp8: bool = False
+    # with dsa: MLA latent cache as raw per-tensor E4M3 (HIP TileLang / AITER /
+    # Triton layout, 512 values a slot, no block scales), else bf16
+    kv_fp8: bool = False
 
 
 def build_flash_kernel(key: FlashBuild):
@@ -356,6 +361,9 @@ def build_flash_kernel(key: FlashBuild):
     DENSE_SH = key.dense_shuffled
     EXPERT_FP8 = key.expert_fp8
     assert not EXPERT_FP8 or not (dense or head)
+    CACHE_FP8 = dsa and key.kv_fp8
+    # MLA latent row bytes a value: raw E4M3, or bf16
+    KV_ITEM = 1 if CACHE_FP8 else 2
     whole = kda or dsa
     assert W <= guard.FLAG_WORDS
     if head:
@@ -370,6 +378,7 @@ def build_flash_kernel(key: FlashBuild):
                 ("b", kda and key.state_bf16),
                 ("o", dsa and not key.select_ctas),
                 ("f", EXPERT_FP8),
+                ("c", CACHE_FP8),
             )
             if on
         }
@@ -2758,6 +2767,38 @@ def build_flash_kernel(key: FlashBuild):
                     )
                 )
 
+            def store_mla(slot, value):
+                """Normed latent of one live row into the MLA cache (bf16 or raw E4M3)."""
+                row_addr = tv["kv_cache"] + (
+                    fx.Int64(slot // KVB) * KVE + fx.Int64((slot % KVB) * KVR)
+                ) * fx.Int64(KV_ITEM)
+                r_kv = _rsrc(row_addr)
+                if const_expr(CACHE_FP8):
+                    rounded = bf16_round(value)
+                    kvn, _ = _fp8_roundtrip(rounded, rounded)
+                    pair = fx.Int32(
+                        rocdl.cvt_pk_fp8_f32(
+                            T.i32, kvn, _xshfl(kvn, 1), fx.Int32(0), False
+                        )
+                    ) & fx.Int32(0xFFFF)
+                    upper_pair = bpermute_i32(
+                        fp8_kv_upper_pair_lane(lane) * 4, pair
+                    )
+                    if lane % 4 == 0:
+                        bo.buffer_store(
+                            pair | (upper_pair << 16),
+                            r_kv,
+                            tid // 4,
+                            cache_modifier=CM_DEV,
+                        )
+                else:
+                    bo.buffer_store(
+                        value.to(fx.BFloat16),
+                        r_kv,
+                        tid,
+                        cache_modifier=CM_DEV,
+                    )
+
             def cache_row(s):
                 pos = row_word(s, ROW_POS)
                 slot = row_word(s, ROW_SLOT)
@@ -2779,15 +2820,7 @@ def build_flash_kernel(key: FlashBuild):
                 # dummy, which its graph runner gives pad rows) writes nothing
                 live = (pos >= 0) & (slot > 0)
                 if live:
-                    row_addr = tv["kv_cache"] + (
-                        fx.Int64(slot // KVB) * KVE + fx.Int64((slot % KVB) * KVR)
-                    ) * fx.Int64(2)
-                    bo.buffer_store(
-                        fx.Float32(kv * rstd * g).to(fx.BFloat16),
-                        _rsrc(row_addr),
-                        tid,
-                        cache_modifier=CM_DEV,
-                    )
+                    store_mla(slot, fx.Float32(kv * rstd * g))
                 mean = block_sum(lk.select(kraw, fx.Float32(0.0))) * (1.0 / INDEX_DIM)
                 cen = lk.select(kraw - mean, fx.Float32(0.0))
                 var = block_sum(cen * cen) * (1.0 / INDEX_DIM)
@@ -2941,16 +2974,7 @@ def build_flash_kernel(key: FlashBuild):
                     rstd = _rsq(sums[j] * (1.0 / KV_LORA) + EPS)
                     live = (pos[j] >= 0) & (slot[j] > 0)
                     if live:
-                        row_addr = tv["kv_cache"] + (
-                            fx.Int64(slot[j] // KVB) * KVE
-                            + fx.Int64((slot[j] % KVB) * KVR)
-                        ) * fx.Int64(2)
-                        bo.buffer_store(
-                            fx.Float32(kv[j] * rstd * g).to(fx.BFloat16),
-                            _rsrc(row_addr),
-                            tid,
-                            cache_modifier=CM_DEV,
-                        )
+                        store_mla(slot[j], fx.Float32(kv[j] * rstd * g))
                     kn.append(
                         bf16_round(
                             cen[j] * _rsq(var[j] * (1.0 / INDEX_DIM) + INDEX_EPS) * lnw
@@ -4191,16 +4215,23 @@ def build_flash_kernel(key: FlashBuild):
                         lds_st(keys, SPLIT_KEYS + lane, tok % KVB)
 
                     def kv_row(blk, off):
+                        """One MLA latent row as 8 bf16 (4 i32 words); dequant from
+                        raw E4M3 when ``CACHE_FP8``. Callers ``.bitcast(Float32)``."""
+                        r_kv = _rsrc(
+                            tv["kv_cache"]
+                            + (fx.Int64(blk) * KVE + fx.Int64(off * KVR))
+                            * fx.Int64(KV_ITEM)
+                        )
+                        if const_expr(CACHE_FP8):
+                            raw = fx.Vector(
+                                bo.buffer_load(
+                                    r_kv, lane * 2, vec_width=2, dtype=T.i32
+                                )
+                            )
+                            return _fp8_to_bf16x8(raw[0], raw[1])
                         return fx.Vector(
                             bo.buffer_load(
-                                _rsrc(
-                                    tv["kv_cache"]
-                                    + (fx.Int64(blk) * KVE + fx.Int64(off * KVR))
-                                    * fx.Int64(2)
-                                ),
-                                lane * 4,
-                                vec_width=4,
-                                dtype=T.i32,
+                                r_kv, lane * 4, vec_width=4, dtype=T.i32
                             )
                         )
 

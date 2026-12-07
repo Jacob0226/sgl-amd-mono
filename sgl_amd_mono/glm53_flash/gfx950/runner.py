@@ -138,10 +138,10 @@ class FlashDsaWeights(msgspec.Struct, frozen=True):
 
 
 class FlashDsaCaches(msgspec.Struct, frozen=True):
-    """One sparse-attention layer's SGLang caches: the bf16 MLA latent cache
-    [slots, row] (``row`` >= 512 elements), the uint8 index cache [index pages,
-    64 pools x 132 B] (the pools' FP8 values in 16-pool x 16-byte tiles, then their
-    f32 scales), and the bf16 kpool k and gate rings [request slots, 4, 128]."""
+    """One sparse-attention layer's SGLang caches: the MLA latent cache [slots, row]
+    (``row`` >= 512 elements; bf16 or raw per-tensor E4M3), the uint8 index cache
+    [index pages, 64 pools x 132 B] (the pools' FP8 values in 16-pool x 16-byte tiles,
+    then their f32 scales), and the bf16 kpool k and gate rings [request slots, 4, 128]."""
 
     kv_cache: torch.Tensor
     idx_cache: torch.Tensor
