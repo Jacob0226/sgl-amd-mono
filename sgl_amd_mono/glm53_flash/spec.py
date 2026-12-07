@@ -193,6 +193,7 @@ SGLANG_READS = {
     "srt/arg_groups/speculative_hook.py": ('"EAGLE"', '"NEXTN"'),
     "srt/runtime_context.py": (
         "get_device",
+        "get_model",
         "get_parallel",
         "get_spec",
         "process_model_config",

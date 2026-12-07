@@ -801,9 +801,10 @@ def test_a_step_that_captures_hidden_states_hands_on_the_normed_rows(monkeypatch
     assert torch.equal(on.out, off.out)
 
 
-def _build_keys(monkeypatch, temporal, widths=(2, 4, 8), fp8=False):
+def _build_keys(monkeypatch, temporal, widths=(2, 4, 8), fp8=False, kv_fp8=False):
     """The build keys ``_build`` makes, on fake weights and runtimes, with the KDA
-    state pool in ``temporal`` and block-FP8 experts with ``fp8``."""
+    state pool in ``temporal``, block-FP8 experts with ``fp8``, and an FP8 MLA
+    cache with ``kv_fp8``."""
     import sglang.srt.configs.mamba_utils as mamba_utils
     import sglang.srt.runtime_context as runtime_context
 
@@ -826,6 +827,13 @@ def _build_keys(monkeypatch, temporal, widths=(2, 4, 8), fp8=False):
     )
     monkeypatch.setattr(
         runtime_context, "get_device", lambda: SimpleNamespace(watchdog_timeout=300)
+    )
+    monkeypatch.setattr(
+        runtime_context,
+        "get_model",
+        lambda: SimpleNamespace(
+            kv_cache_dtype="fp8_e4m3" if kv_fp8 else "bfloat16"
+        ),
     )
     dsa = SimpleNamespace(fp8=(True,) * 3, shuffled=(False,) * 3)
     monkeypatch.setattr(
@@ -891,6 +899,14 @@ def test_block_fp8_experts_build_every_moe_launch_for_fp8_experts(monkeypatch, f
     for k in keys:
         moe = not (k.dense or k.head)
         assert k.expert_fp8 == (fp8 and moe), k
+
+
+@_needs_gpu
+@pytest.mark.parametrize("kv_fp8", [False, True])
+def test_fp8_kv_builds_every_dsa_launch_for_an_fp8_mla_cache(monkeypatch, kv_fp8):
+    keys = _build_keys(monkeypatch, torch.float32, kv_fp8=kv_fp8)
+    for k in keys:
+        assert k.kv_fp8 == (kv_fp8 and k.dsa), k
 
 
 def _kda_cache(rec, ir, slots=3, heads=2, p3=6, rows=2, verify=4):
