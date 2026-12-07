@@ -2781,9 +2781,7 @@ def build_flash_kernel(key: FlashBuild):
                             T.i32, kvn, _xshfl(kvn, 1), fx.Int32(0), False
                         )
                     ) & fx.Int32(0xFFFF)
-                    upper_pair = bpermute_i32(
-                        fp8_kv_upper_pair_lane(lane) * 4, pair
-                    )
+                    upper_pair = bpermute_i32(fp8_kv_upper_pair_lane(lane) * 4, pair)
                     if lane % 4 == 0:
                         bo.buffer_store(
                             pair | (upper_pair << 16),
@@ -4224,15 +4222,11 @@ def build_flash_kernel(key: FlashBuild):
                         )
                         if const_expr(CACHE_FP8):
                             raw = fx.Vector(
-                                bo.buffer_load(
-                                    r_kv, lane * 2, vec_width=2, dtype=T.i32
-                                )
+                                bo.buffer_load(r_kv, lane * 2, vec_width=2, dtype=T.i32)
                             )
                             return _fp8_to_bf16x8(raw[0], raw[1])
                         return fx.Vector(
-                            bo.buffer_load(
-                                r_kv, lane * 4, vec_width=4, dtype=T.i32
-                            )
+                            bo.buffer_load(r_kv, lane * 4, vec_width=4, dtype=T.i32)
                         )
 
                     kidx = t * SPLIT_KEYS + lane

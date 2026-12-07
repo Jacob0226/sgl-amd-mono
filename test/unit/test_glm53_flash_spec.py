@@ -831,9 +831,7 @@ def _build_keys(monkeypatch, temporal, widths=(2, 4, 8), fp8=False, kv_fp8=False
     monkeypatch.setattr(
         runtime_context,
         "get_model",
-        lambda: SimpleNamespace(
-            kv_cache_dtype="fp8_e4m3" if kv_fp8 else "bfloat16"
-        ),
+        lambda: SimpleNamespace(kv_cache_dtype="fp8_e4m3" if kv_fp8 else "bfloat16"),
     )
     dsa = SimpleNamespace(fp8=(True,) * 3, shuffled=(False,) * 3)
     monkeypatch.setattr(
