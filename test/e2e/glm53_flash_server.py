@@ -7,11 +7,13 @@ import os
 MODEL = os.environ.get("GLM_53_FLASH_MODEL_PATH", "amd/GLM-5.3-Flash-Quark-MXFP4")
 # fp8 with the block-FP8 checkpoint (zai-org/GLM-5.3-Flash) as the model path
 QUANTIZATION = os.environ.get("GLM_53_FLASH_QUANTIZATION", "quark")
+# block-FP8 checkpoint uses HIP's raw FP8 MLA KV; Quark MXFP4 keeps bf16 KV
+KV_CACHE_DTYPE = "fp8_e4m3" if QUANTIZATION == "fp8" else "bfloat16"
 ENV = {"SGLANG_USE_AITER": "1", "AITER_ONLINE_TUNE": "0"}
 # The cookbook's MI355X high-throughput MXFP4 cell, except: a checkpoint whose shared
 # expert is MXFP4 (SGLang fuses it into the routed experts), EP 1 (the kernels shard
-# every expert by TP) and a bf16 KV cache. Without --enable-amd-monokernel, so a test
-# can launch the normal path too.
+# every expert by TP). Without --enable-amd-monokernel, so a test can launch the
+# normal path too.
 ARGS = [
     "--trust-remote-code",
     "--quantization",
@@ -35,7 +37,7 @@ ARGS = [
     "--dsa-decode-backend",
     "tilelang",
     "--kv-cache-dtype",
-    "bfloat16",
+    KV_CACHE_DTYPE,
     "--moe-runner-backend",
     "aiter",
     "--reasoning-parser",
