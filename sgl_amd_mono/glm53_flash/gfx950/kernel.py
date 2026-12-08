@@ -977,14 +977,14 @@ def build_flash_kernel(key: FlashBuild):
             return coef * s
 
         def unit_native_fp8(
-            w_rsrc, s_rsrc, rg, kc, K, b_word, b_scale_word, coef, ln, s_rg
+            w_rsrc, s_rsrc, rg, kc, K, b_word, b_scale_word, coef, ln, s_rg, s=None
         ):
             """128-K block ``kc`` of row group ``rg`` of an FP8 [rows, K] weight in
             AITER's (16, 16) layout ([rows / 16, K / 32, 2, 16 rows, 16 bytes]) for the
             scaled MFMA: lane group g holds the block's 16-byte K chunks g and 4 + g,
             as ``lds_mxfp8`` reads the B row. The weight's E8M0 is 1; the f32 128 x 128
-            block scale of row group ``s_rg`` (that of the lane's output rows)
-            multiplies the product."""
+            block scale of row group ``s_rg`` (that of the lane's output rows), or the
+            already loaded ``s``, multiplies the product."""
             g, r = ln // 16, ln % 16
             byte = (rg * (K // 32) + kc * 4 + g // 2) * 512 + (g % 2) * 256 + r * 16
             raw = [
@@ -995,8 +995,13 @@ def build_flash_kernel(key: FlashBuild):
                 )
                 for h in range(2)
             ]
-            s = ld_f32(s_rsrc, (s_rg // 8) * (K // 128) + kc)
+            if const_expr(s is None):
+                s = fp8_block_scale(s_rsrc, s_rg, kc, K)
             return ("native_fp8", (raw, b_scale_word), scaled_coef(coef, s), b_word)
+
+        def fp8_block_scale(s_rsrc, s_rg, kc, K):
+            """The f32 128 x 128 block scale of row group ``s_rg``, K block ``kc``."""
+            return ld_f32(s_rsrc, (s_rg // 8) * (K // 128) + kc)
 
         def unit_expert(
             w_rsrc,
@@ -1013,7 +1018,8 @@ def build_flash_kernel(key: FlashBuild):
         ):
             """An expert weight unit against the MXFP8 rows: FP8 (``s_rg``: the row
             group of the lane's output rows, if not ``rg``) or MXFP4
-            (``unit_native_mxfp4``; ``scale``: its preloaded scale word)."""
+            (``unit_native_mxfp4``; ``scale``: its preloaded scale word, or with FP8 its
+            preloaded f32 block scale)."""
             ln = lane if ln is None else ln
             if const_expr(EXPERT_FP8):
                 return unit_native_fp8(
@@ -1027,6 +1033,7 @@ def build_flash_kernel(key: FlashBuild):
                     coef,
                     ln,
                     rg if s_rg is None else s_rg,
+                    scale,
                 )
             return unit_native_mxfp4(
                 w_rsrc, s_rsrc, rg, kc, K, b_word, b_scale_word, coef, ln, scale
@@ -1218,36 +1225,41 @@ def build_flash_kernel(key: FlashBuild):
             exponent = fx.max(fx.min(exponent, fx.Int32(254)), fx.Int32(1))
             return exponent, _rcp((exponent << 23).bitcast(fx.Float32))
 
-        def stage_xq(samples):
+        def stage_xq(samples, chunk=None):
             """Poll the gate's packed FP8 activation + block scales of ``samples``
-            into LDS."""
+            into LDS, ``chunk`` samples a poll (all at once by default): a chunk's
+            values are stored before the next is loaded, so few stay live."""
             nxw = HIDDEN // 4 // THREADS
             nscale = XQ_GROUPS
-            got = poll(
-                [
-                    (mb("xq"), sx * (HIDDEN // 4) + tid + i * THREADS, 1)
-                    for sx in samples
-                    for i in range(nxw)
-                ]
-                + [
-                    (mb("xqs"), sx * nscale + fx.min(tid, nscale - 1), 1)
-                    for sx in samples
-                ]
-            )
-            for j in range_constexpr(len(samples)):
-                for i in range_constexpr(nxw):
-                    wd = tid + i * THREADS
-                    lds_st(
-                        xs,
-                        j * (HIDDEN // 4) + wd,
-                        got[j * nxw + i][0].bitcast(fx.Float32),
-                    )
-                if tid < nscale:
-                    lds_st(
-                        misc,
-                        8 + j * nscale + tid,
-                        got[len(samples) * nxw + j][0].bitcast(fx.Float32),
-                    )
+            step = len(samples) if chunk is None else chunk
+            for j0 in range_constexpr(0, len(samples), step):
+                part = samples[j0 : j0 + step]
+                got = poll(
+                    [
+                        (mb("xq"), sx * (HIDDEN // 4) + tid + i * THREADS, 1)
+                        for sx in part
+                        for i in range(nxw)
+                    ]
+                    + [
+                        (mb("xqs"), sx * nscale + fx.min(tid, nscale - 1), 1)
+                        for sx in part
+                    ]
+                )
+                for jj in range_constexpr(len(part)):
+                    j = j0 + jj
+                    for i in range_constexpr(nxw):
+                        wd = tid + i * THREADS
+                        lds_st(
+                            xs,
+                            j * (HIDDEN // 4) + wd,
+                            got[jj * nxw + i][0].bitcast(fx.Float32),
+                        )
+                    if tid < nscale:
+                        lds_st(
+                            misc,
+                            8 + j * nscale + tid,
+                            got[len(part) * nxw + jj][0].bitcast(fx.Float32),
+                        )
 
         def st_mxfp8(k, q0, q1):
             """Store one row-major MXFP8 pair for the scaled MFMA."""
@@ -5116,7 +5128,14 @@ def build_flash_kernel(key: FlashBuild):
                     rgi, k = side * 2 + h, m * 2 + d
                     kc = wave * UG_KU + k
                     scale = None
-                    if const_expr(not EXPERT_FP8):
+                    if const_expr(EXPERT_FP8):
+                        # a side's two row groups share a 128-row scale block
+                        if const_expr((side, k) not in scale_words):
+                            scale_words[(side, k)] = fp8_block_scale(
+                                rs, rgs[side * 2], kc, HIDDEN
+                            )
+                        scale = scale_words[(side, k)]
+                    else:
                         if const_expr((side, m) not in scale_words):
                             scale_words[(side, m)] = mxfp4_scale_word(
                                 rs, rgs[side * 2], kc - d, HIDDEN
@@ -5142,7 +5161,8 @@ def build_flash_kernel(key: FlashBuild):
                         [
                             _uniform(pick(first, n, j)) // MOE_SLOTS
                             for j in range(UNIT_ROWS)
-                        ]
+                        ],
+                        chunk=4,
                     )
                 gpu.barrier()
                 accs = [[fx.Float32(0.0) for _ in range(4)] for _ in range(UG_RG)]
@@ -5203,6 +5223,7 @@ def build_flash_kernel(key: FlashBuild):
             DN_NK = expert_inter // 128
             RGW = max(1, 16 // DN_NK)
             HC = RGW * WAVES * 16
+            assert not EXPERT_FP8 or 8 % RGW == 0
             N_HC = HIDDEN // HC
             MW = expert_inter // 4
             MB = expert_inter // 32
@@ -5228,7 +5249,12 @@ def build_flash_kernel(key: FlashBuild):
 
                 def d_unit(r, kc):
                     scale = None
-                    if const_expr(not EXPERT_FP8 and RGW % 2 == 0 and DN_NK % 2 == 0):
+                    if const_expr(EXPERT_FP8):
+                        # the wave's RGW row groups share a 128-row scale block
+                        if const_expr(kc not in dn_words):
+                            dn_words[kc] = fp8_block_scale(sb, rg0, kc, expert_inter)
+                        scale = dn_words[kc]
+                    elif const_expr(RGW % 2 == 0 and DN_NK % 2 == 0):
                         if const_expr((r // 2, kc // 2) not in dn_words):
                             dn_words[(r // 2, kc // 2)] = mxfp4_scale_word(
                                 sb, rg0 + r - r % 2, kc - kc % 2, expert_inter
@@ -5363,7 +5389,7 @@ def build_flash_kernel(key: FlashBuild):
         # weight batch instead
         def stage_all_xq():
             wait_ready("box_a")
-            stage_xq(list(range(S)))
+            stage_xq(list(range(S)), chunk=4)
 
         if const_expr(ROUTER_OWN_ROW):
             late_xq = (
@@ -5405,7 +5431,8 @@ def build_flash_kernel(key: FlashBuild):
         # column n, so the task reduces its tiles once
         N_UG_C = expert_inter // UG_BLK
         UG_NQ = UG_HALF * UG_RG * UG_KU
-        UG_BATCH = 8 if S <= 4 else 4
+        # FP8 units hold twice the bytes: a batch of 8 spills at 4 rows
+        UG_BATCH = 8 if S <= 4 and not EXPERT_FP8 else 4
         ug_red = xs + S * XW if UG_RED_IN_X else red
         for t in range(start("ug"), N_UG, G):
             t = fx.Int32(t)
@@ -5435,7 +5462,14 @@ def build_flash_kernel(key: FlashBuild):
                 rs = _rsrc(s_ug + fx.Int64(experts[i]) * fx.Int64(UG_S_BYTES))
                 kc = wave * UG_KU + k
                 scale = None
-                if const_expr(not EXPERT_FP8):
+                if const_expr(EXPERT_FP8):
+                    # a side's two row groups share a 128-row scale block
+                    if const_expr((i, side, k) not in scale_words):
+                        scale_words[(i, side, k)] = fp8_block_scale(
+                            rs, rgs[side * 2], kc, HIDDEN
+                        )
+                    scale = scale_words[(i, side, k)]
+                else:
                     if const_expr((i, side, m) not in scale_words):
                         scale_words[(i, side, m)] = mxfp4_scale_word(
                             rs, rgs[side * 2], kc - d, HIDDEN
@@ -5638,20 +5672,20 @@ def build_flash_kernel(key: FlashBuild):
                 pre = [u_dn(cc) for cc in range(min(DN_BATCH, DN_UPW))]
             # every row's mid into LDS as MXFP8: the routed slots' words and exponents as
             # up/gate published them, the shared expert's f32 values quantized here
-            specs = [(mb("midq"), dn_word(q), 2) for q in range(DN_NRQ)]
-            specs += [(mb("midqs"), dn_blk(q), 1) for q in range(DN_NBQ)]
-            specs += [(mb("mid"), dn_sh(q) * 2, 2) for q in range(DN_NSQ)]
-            got = poll(specs)
+            # (polled in parts, each stored before the next loads: few stay live)
+            got = poll([(mb("midq"), dn_word(q), 2) for q in range(DN_NRQ)])
             for q in range_constexpr(DN_NRQ):
                 if tid + q * THREADS < S * DN_RQ:
                     for j in range_constexpr(2):
                         lds_st(xs, dn_word(q) + j, got[q][j].bitcast(fx.Float32))
+            got = poll([(mb("midqs"), dn_blk(q), 1) for q in range(DN_NBQ)])
             for q in range_constexpr(DN_NBQ):
                 if tid + q * THREADS < S * DN_BQ:
-                    lds_st(misc, dn_blk(q), got[DN_NRQ + q][0].bitcast(fx.Float32))
+                    lds_st(misc, dn_blk(q), got[q][0].bitcast(fx.Float32))
+            got = poll([(mb("mid"), dn_sh(q) * 2, 2) for q in range(DN_NSQ)])
             for q in range_constexpr(DN_NSQ):
                 if tid + q * THREADS < S * DN_SQ:
-                    v = got[DN_NRQ + DN_NBQ + q]
+                    v = got[q]
                     q0, q1, qs = quant_mxfp8(
                         v[0].bitcast(fx.Float32), v[1].bitcast(fx.Float32)
                     )
