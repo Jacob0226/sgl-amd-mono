@@ -20,10 +20,11 @@ SGLANG_READS = {
         "speculative_eagle_topk",
         "speculative_num_steps",
         "speculative_num_draft_tokens",
+        "watchdog_timeout",
     ),
     "srt/configs/mamba_utils.py": ("mamba2_state_dtype",),
     "srt/layers/layer_boundary/__init__.py": ("get_attn_tp_context",),
-    "srt/runtime_context.py": ("get_parallel", "get_spec"),
+    "srt/runtime_context.py": ("get_device", "get_parallel", "get_spec"),
 }
 
 
@@ -122,14 +123,29 @@ class _Built:
 
 def build(model, hf_config, ctx):
     from sglang.srt.configs.mamba_utils import mamba2_state_dtype
-    from sglang.srt.runtime_context import get_parallel, get_spec
+    from sglang.srt.runtime_context import get_device, get_parallel, get_spec
+
+    from sgl_amd_mono.common import guard
 
     p = get_parallel()
     L = int(get_spec().speculative_num_draft_tokens)
     device = model.model.layers[0].input_layernorm.weight.device
     state_bf16 = mamba2_state_dtype(hf_config).temporal == torch.bfloat16
+    # a launch may be a step's first, whose peers enter late: up to half the
+    # watchdog, as the narrow ones' first launch
+    deadline_s = min(
+        max(ctx.deadline_s, 0.5 * get_device().watchdog_timeout),
+        guard.MAX_DEADLINE_TICKS // guard.CLOCK_HZ,
+    )
     w = wide.Wide(
-        model, p.tp_rank, p.tp_group.cpu_group, device, L, state_bf16, ctx.copies
+        model,
+        p.tp_rank,
+        p.tp_group.cpu_group,
+        device,
+        L,
+        state_bf16,
+        ctx.copies,
+        deadline_s,
     )
     w.warmup()
     torch.cuda.empty_cache()

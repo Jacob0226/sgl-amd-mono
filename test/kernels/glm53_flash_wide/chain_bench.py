@@ -124,6 +124,7 @@ def run(a, reqs, rank, tp, dev, cpu):
     launch = layer.build(m, tt, tp, LB, ONORM_EPS, True, True, "route", t1=True)
     plan = launch.plan
     epoch = z(plan["epoch_words"], dt=torch.int32)
+    layer.set_deadline(epoch, 60)
     scratch = z(plan["scratch_words"], dt=torch.int32)
     peers = PeerBuffer(plan["peer_bytes"], cpu, rank, tp, dev)
     peers.bytes.zero_()

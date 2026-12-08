@@ -180,6 +180,7 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
     )
     plan = launch.plan
     epoch = z(plan["epoch_words"], dt=torch.int32)
+    layer.set_deadline(epoch, 60)
     scratch = z(plan["scratch_words"], dt=torch.int32)
     peers = PeerBuffer(plan["peer_bytes"], cpu, rank, tp, dev)
     peers.bytes.zero_()

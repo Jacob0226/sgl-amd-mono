@@ -208,12 +208,19 @@ class Wide:
     """One rank's wide launches: per bucket, the T1 and non-T1 builds and their
     buffers; ``backbone`` runs a step."""
 
-    def __init__(self, model, rank, group, device, L, state_bf16, copies):
+    def __init__(self, model, rank, group, device, L, state_bf16, copies, deadline_s):
+        from sgl_amd_mono.common import guard
+
         assert L in SUPPORTED_L, L
         self.lm = model
         self.bb = bb = model.model
         self.rank, self.group, self.device, self.L = rank, group, device, L
         self.state_bf16 = state_bf16
+        self.deadline_s = deadline_s
+        # SGLANG_AMD_MONO_FAULT_INJECT stalls a step's first launch (layer 3 is a DSA
+        # layer: its seam before the attention), so its ``after`` counts a bucket's
+        # steps
+        self.fault = guard.fault_injection(rank) or (0, 0)
         idx = [
             i for i in range(bb.start_layer, bb.end_layer) if is_covered(bb.layers[i])
         ]
@@ -262,6 +269,7 @@ class Wide:
             if kind == "kda"
             else (False, "agate" if kind == "a" else "route")
         )
+        site, after = self.fault if (kind, t1) == ("a", False) else (0, 0)
         return lay.build(
             b,
             self.L,
@@ -273,6 +281,8 @@ class Wide:
             stop,
             t1=t1,
             body=body,
+            fault_site=site,
+            fault_after=after,
         )
 
     def _kinds(self):
@@ -284,8 +294,10 @@ class Wide:
         if b in self.bufs:
             return self.bufs[b]
         from sgl_amd_mono.common.peer import PeerBuffer
+        from sgl_amd_mono.common.precompile import compile_only
         from sgl_amd_mono.glm53_flash.gfx950.config import MOE_SLOTS, N_EXPERTS
         from sgl_amd_mono.glm53_flash.gfx950.wide import kda, sort
+        from sgl_amd_mono.glm53_flash.gfx950.wide.layer import set_deadline
 
         assert MOE_SLOTS == TOPK_SLOTS
         dev, bf, f32, i32 = self.device, torch.bfloat16, torch.float32, torch.int32
@@ -298,13 +310,18 @@ class Wide:
         var = {}
         for kind, t1 in self._kinds():
             launch = self._build(b, kind, t1)
+            # compiled before the handshake, so no rank's first launch waits out a
+            # slower rank's compile
+            compile_only(launch)
             pl = launch.plan
             pb = PeerBuffer(pl["peer_bytes"], self.group, self.rank, TP, dev)
             pb.bytes.zero_()
+            epoch = z(pl["epoch_words"], dt=i32)
+            set_deadline(epoch, self.deadline_s)
             var[kind, t1] = dict(
                 launch=launch,
                 peers=pb,
-                epoch=z(pl["epoch_words"], dt=i32),
+                epoch=epoch,
                 scratch=z(pl["scratch_words"], dt=i32),
             )
 
