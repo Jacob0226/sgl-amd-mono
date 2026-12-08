@@ -50,7 +50,6 @@ from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 from sgl_amd_mono.common import guard
 from sgl_amd_mono.common.epoch import kernel_symbol, spin_until
 from sgl_amd_mono.common.ops import (
-    ballot,
     bpermute_i32,
     div_rn,
     fp8_pack4,
@@ -469,14 +468,13 @@ def build_flash_kernel(key: FlashBuild):
     RED_OFF = DNW_OFF + S * MOE_SLOTS
     OUT_OFF = RED_OFF + RED_WORDS
     OUT_WORDS = max(S * ROW_TILE, S * 2 * UG_TILE, S * DN_TILE)
-    # the grouped MoE's route table: each expert's row mask (2 words), pick count and
-    # first pick, the units (expert | rows - 1 << 9 | first pick << 13) in expert
+    # the grouped MoE's route table: each expert's row mask (2 words) and first pick,
+    # the units (expert | rows - 1 << 9 | first pick << 13) in expert
     # order, the picks (row * MOE_SLOTS + slot) by expert then row, scan sums, units
     NE1 = N_EXPERTS + 1
     U_MAX = grouped_units_max(S)
     RT_MASK = OUT_OFF + OUT_WORDS
-    RT_CNT = RT_MASK + 2 * NE1
-    RT_POFF = RT_CNT + NE1
+    RT_POFF = RT_MASK + 2 * NE1
     RT_UNIT = RT_POFF + NE1
     RT_PICK = RT_UNIT + U_MAX
     RT_WSUM = RT_PICK + S * MOE_SLOTS
@@ -5022,29 +5020,32 @@ def build_flash_kernel(key: FlashBuild):
             runs a contiguous range of a stage's tasks, so it stages a unit's rows
             once."""
             rti = fx.recast_iter(fx.Int32, xs)
+            # each expert's row mask (bit s: row s picks it), cleared before the
+            # routing barrier and OR-ed by the picks after it
+            for p0 in range_constexpr(0, 2 * NE1, THREADS):
+                if p0 + tid < 2 * NE1:
+                    lds_st(rti, RT_MASK + p0 + tid, fx.Int32(0))
             dn_route(load_bias())
             gpu.barrier()
-            # each expert's row mask: wave w the experts w, w + 8, ..; lane s row s
-            wv = _uniform(wave)
-            row_keys = [
-                lds_ld(keys, fx.min(lane, S - 1) * MOE_SLOTS + k)
-                for k in range(MOE_SLOTS)
-            ]
-            for i in range_constexpr((NE1 + WAVES - 1) // WAVES):
-                e = wv + i * WAVES
-                if e < NE1:
-                    hit = row_keys[0] == e
-                    for k in range_constexpr(1, MOE_SLOTS):
-                        hit = hit | (row_keys[k] == e)
-                    bits = ballot(hit & (lane < S))
-                    if lane == 0:
-                        lds_st(rti, RT_MASK + 2 * e, fx.Int32(bits))
-                        lds_st(rti, RT_MASK + 2 * e + 1, fx.Int32(bits >> 32))
-                        lds_st(rti, RT_CNT + e, popcount(bits))
+            for p0 in range_constexpr(0, S * MOE_SLOTS, THREADS):
+                if p0 + tid < S * MOE_SLOTS:
+                    s = (p0 + tid) // MOE_SLOTS
+                    fx.llvm.atomic_or(
+                        rti + (RT_MASK + 2 * lds_ld(keys, p0 + tid) + s // 32),
+                        fx.Int32(1) << (s % 32),
+                        syncscope="workgroup",
+                    )
             gpu.barrier()
+
+            def row_mask(e):
+                """Expert e's row mask (64 bits)."""
+                return (fx.Int64(lds_ld(rti, RT_MASK + 2 * e + 1)) << 32) | (
+                    fx.Int64(lds_ld(rti, RT_MASK + 2 * e)) & fx.Int64(0xFFFFFFFF)
+                )
+
             # an exclusive scan of (picks | units << 16) in expert order -> each
             # expert's first pick and its units
-            cnt = lds_ld(rti, RT_CNT + fx.min(tid, NE1 - 1))
+            cnt = popcount(row_mask(fx.min(tid, NE1 - 1)))
             v = (tid < NE1).select(
                 cnt | (((cnt + UNIT_ROWS - 1) // UNIT_ROWS) << 16), fx.Int32(0)
             )
@@ -5077,10 +5078,7 @@ def build_flash_kernel(key: FlashBuild):
             if tid < S * MOE_SLOTS:
                 e = lds_ld(keys, tid)
                 s = tid // MOE_SLOTS
-                m = (fx.Int64(lds_ld(rti, RT_MASK + 2 * e + 1)) << 32) | (
-                    fx.Int64(lds_ld(rti, RT_MASK + 2 * e)) & fx.Int64(0xFFFFFFFF)
-                )
-                below = popcount(m & ((fx.Int64(1) << fx.Int64(s)) - 1))
+                below = popcount(row_mask(e) & ((fx.Int64(1) << fx.Int64(s)) - 1))
                 lds_st(rti, RT_PICK + lds_ld(rti, RT_POFF + e) + below, tid)
             gpu.barrier()
             n_units = _uniform(lds_ld(rti, RT_N))
@@ -5230,7 +5228,14 @@ def build_flash_kernel(key: FlashBuild):
             GDN_W_BYTES, GDN_S_BYTES = expert_bytes(HIDDEN, expert_inter)
             NWQ = UNIT_ROWS * MW // 2 // THREADS
             assert NWQ * THREADS * 2 == UNIT_ROWS * MW and UNIT_ROWS * MB <= THREADS
-            lo, hi = cta_tasks("down", n_units * N_HC)
+            # a CTA's down tasks bring its up/gate and down tasks (equal bytes) to an
+            # equal share of both: its range is the prefix of those shares less the
+            # prefix of its up/gate ones (the two stages start at the same CTA)
+            assert base["down"] == base["ug"]
+            b_ug = start("ug")
+            n_ug, n_all = n_units * N_UG_C, n_units * (N_UG_C + N_HC)
+            lo = b_ug * n_all // G - b_ug * n_ug // G
+            hi = (b_ug + 1) * n_all // G - (b_ug + 1) * n_ug // G
             for ti in range(lo, hi, 1):
                 ti = fx.Int32(ti)
                 u = ti // N_HC
