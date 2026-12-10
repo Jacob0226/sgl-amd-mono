@@ -197,9 +197,8 @@ A reviewer checks each of these on every kernel PR:
 - A new model adds, in the same PR: its entries in `SPECS`, its unit, kernel and
   serving tests and its recipe under `test/e2e/`, its entry in
   `scripts/ci/models.py`, a `README.md` in its package, one row in the README's
-  supported-models table, and one line in `.github/CODEOWNERS` naming its owner.
-  The CI's scripts come from the base branch, so until that entry merges the
-  author gives the model's results by hand.
+  supported-models table. The CI's scripts come from the base branch, so until
+  that entry merges the author gives the model's results by hand.
 - Stage files by name. A GPU fault can leave core dumps in the working
   directory; set `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` when running GPU tests.
 
