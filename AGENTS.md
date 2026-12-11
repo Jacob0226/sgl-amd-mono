@@ -5,7 +5,10 @@ plugin: `sgl_amd_mono/__init__.py` maps each HF architecture (and, where two
 models share one, its model type) to a spec (`SPECS`), and SGLang imports that
 spec only when the server runs with `--enable-amd-monokernel`. The spec admits
 or refuses the setup, builds the kernels after the model loads, and runs the
-steps it covers; every other step runs SGLang's own code.
+steps it covers; every other step runs SGLang's own code. A model with a second
+implementation of its monokernels (another kernel language, e.g. Gluon) lists it
+in `IMPLEMENTATIONS`, which `--enable-amd-monokernel <name>` selects; `SPECS`
+stays its default.
 
 This is the guide for contributing to this repository, written for coding
 agents. Read it before you edit anything. It has three parts:
@@ -66,6 +69,13 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   has, copy it and change the copy, so each can be tuned or removed alone; the
   model picks the directory once, from `common/arch.py`. A few Muse Spark files
   still branch on `GFX1250`; do not add more.
+- **A second implementation is a package of its own.** It lives in
+  `sgl_amd_mono/<model>/<name>/` (its `spec.py` and its ISA directories) and is
+  registered in `IMPLEMENTATIONS[<name>]`. Its spec has its own name, widths and
+  refusals. It shares the model's host code (the HF config constants,
+  `weights.py`, `check.py`) but not the other implementation's kernels: as with
+  ISA directories, copy a kernel rather than import it. Moving a model's default
+  to another implementation is a change of its path in `SPECS`.
 - Do not patch SGLang internals from this package. To replace an SGLang op from
   the plugin, check the first call against SGLang's bit for bit, agree on the
   verdict across ranks, and keep SGLang's op where they disagree

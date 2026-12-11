@@ -11,6 +11,10 @@ The package is an SGLang
 Start SGLang with `--enable-amd-monokernel` and it checks the setup at startup,
 builds the kernels after the model loads, and runs the covered steps with them;
 every other step runs SGLang's own code. Without the flag, SGLang runs untouched.
+Where a model has another implementation of its kernels,
+`--enable-amd-monokernel <name>` (e.g. `gluon`) runs that one instead of the
+model's default; this needs an SGLang whose `--enable-amd-monokernel` takes a
+value.
 
 > **Experimental:** the kernels, the models and setups they cover, and the switch
 > may change.
