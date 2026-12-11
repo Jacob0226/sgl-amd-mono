@@ -1,17 +1,11 @@
 """The GLM-5.3-Flash launch from the tokens keeps a captured graph's step-input table
 apart from eager steps (CPU tensors stand in for the step's), and a KDA launch
-refuses a state or verify scratch of another dtype than its build's. Importing the
-runner and the kernel's build key reaches AITER's GPU arch detection, so the cases
-need a visible GPU."""
+refuses a state or verify scratch of another dtype than its build's."""
 
 from types import SimpleNamespace
 
 import pytest
 import torch
-
-pytestmark = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="the runner's imports need a visible GPU"
-)
 
 
 def _op():

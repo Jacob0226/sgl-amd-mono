@@ -11,6 +11,10 @@ The package is an SGLang
 Start SGLang with `--enable-amd-monokernel` and it checks the setup at startup,
 builds the kernels after the model loads, and runs the covered steps with them;
 every other step runs SGLang's own code. Without the flag, SGLang runs untouched.
+Where a model has another implementation of its kernels,
+`--enable-amd-monokernel <name>` (e.g. `gluon`) runs that one instead of the
+model's default; this needs an SGLang whose `--enable-amd-monokernel` takes a
+value.
 
 > **Experimental:** the kernels, the models and setups they cover, and the switch
 > may change.
@@ -27,6 +31,7 @@ every other step runs SGLang's own code. Without the flag, SGLang runs untouched
 | Qwen3.5-397B-A17B-FP8 | MI355X | 4; 8 (MTP verify: 4) | Decode and MTP target verify | [qwen35_a17b](sgl_amd_mono/qwen35_a17b/README.md) |
 | Qwen3.8-2.4T-A95B (MXFP4) | MI355X | 8 | Decode and NEXTN target verify | [qwen38_a95b_mxfp4](sgl_amd_mono/qwen38_a95b_mxfp4/README.md) |
 | Qwen3.8-Flash-Next (MXFP4) | MI355X | 1 | NEXTN target verify and MTP draft | [qwen38_flash_next](sgl_amd_mono/qwen38_flash_next/README.md) |
+| Qwen4-35B-A3B (BF16) | MI355X | 1 | EAGLE target verify of up to 6 requests | [qwen4_35b_a3b](sgl_amd_mono/qwen4_35b_a3b/README.md) |
 | Muse Spark (MXFP4) | gfx950, gfx1250 | 8 | DFlash2 target verify and draft; no serving recipe yet | [muse_spark](sgl_amd_mono/muse_spark/spec.py) |
 
 MI350X and MI355X are gfx950. The details give the exact row widths, the launches

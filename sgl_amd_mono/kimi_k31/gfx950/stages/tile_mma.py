@@ -21,8 +21,9 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int64, T
 
-from sgl_amd_mono.common.ops import CM_NT, mfma_bf16, rsrc
+from sgl_amd_mono.common.ops import CM_NT, fp8_to_bf16x8, mfma_bf16, rsrc
 from sgl_amd_mono.common.plan import THREADS, WAVES, kernel_sources, key_tuple
+from sgl_amd_mono.kimi_k3.gfx950.stages.wfmt import BF16, fp8_tile_byte
 from sgl_amd_mono.kimi_k31.gfx950.stages.tile import (
     atomic_emit,
     atomic_lin,
@@ -56,7 +57,8 @@ def _shuffle(tid, lane, wave, acc, cl, bm, bn, tm, tn, wy, wx, m0, lin):
             fx.ptr_store(acc[t][b], cl + row * (bn + 4) + col)
     gpu.barrier()
     per = 64 * e
-    assert bn % per == 0 or per % bn == 0
+    # the adds cover the tile once: whole runs of ``per`` elements a wave, e elements a lane inside a row
+    assert bm * bn % (per * WAVES) == 0 and bn % e == 0
     for i in range_constexpr(bm * bn // (per * WAVES)):
         idx = (i * WAVES + wave) * per + lane * e
         row, col = idx // bn, idx % bn
@@ -70,14 +72,32 @@ def _shuffle(tid, lane, wave, acc, cl, bm, bn, tm, tn, wy, wx, m0, lin):
             add(m0 + row, col, [fx.ptr_load(p)])
 
 
-def _loads(tid, xr, ldx, m, m0, wr, ldw, n, n0, k0, bm, bn, xcm=0, wrow=None):
+def _loads(
+    tid,
+    xr,
+    ldx,
+    m,
+    m0,
+    wr,
+    ldw,
+    n,
+    n0,
+    k0,
+    bm,
+    bn,
+    xcm=0,
+    wrow=None,
+    wfmt=BF16,
+    part="xw",
+    pad_skip=False,
+):
     """One K step's pieces: x rows m0 .. + bm, W rows n0 .. + bn (clamped; ``wrow`` maps a
-    W row to the row it is stored at)."""
+    W row to the row it is stored at; ``wfmt`` selects bf16 or FP8/FP8-shuffled W loads).
+    ``part``: "x" or "w" issues only that operand's pieces."""
     out = []
-    for rows, base, r, ld, lim, cm, rmap in (
-        (bm, m0, xr, ldx, m, xcm, None),
-        (bn, n0, wr, ldw, n, CM_NT, wrow),
-    ):
+    for is_w, rows, base, r, ld, lim, cm, rmap in (
+        ((False, bm, m0, xr, ldx, m, xcm, None),) if "x" in part else ()
+    ) + (((True, bn, n0, wr, ldw, n, CM_NT, wrow),) if "w" in part else ()):
         tot = rows * PIECES
         for i in range_constexpr((tot + THREADS - 1) // THREADS):
             e = (
@@ -85,23 +105,82 @@ def _loads(tid, xr, ldx, m, m0, wr, ldw, n, n0, k0, bm, bn, xcm=0, wrow=None):
                 if tot % THREADS
                 else tid + THREADS * i
             )
-            row = fx.min(base + e // PIECES, lim - 1)
+            # an x row past m reads past the descriptor's bound: zeros with no memory request
+            # (its output row is masked; x's descriptor holds m rows)
+            row = fx.min(base + e // PIECES, lim - 1) if is_w else base + e // PIECES
             if const_expr(rmap is not None):
                 row = rmap(row)
-            word = (row * ld + k0 + (e % PIECES) * 8) // 2
-            v = fx.Vector(
-                bo.buffer_load(r, word, vec_width=4, dtype=T.i32, cache_modifier=cm)
-            )
+            if const_expr(is_w and wfmt != BF16):
+                byte = fp8_tile_byte(wfmt, row, k0 + (e % PIECES) * 8, ld)
+                v = fx.Vector(
+                    bo.buffer_load(
+                        r, byte // 4, vec_width=2, dtype=T.i32, cache_modifier=cm
+                    )
+                )
+            elif const_expr(pad_skip and not is_w and i >= 1):
+                v = _x_piece(row < m, r, (row * ld + k0 + (e % PIECES) * 8) // 2, cm)
+            else:
+                word = (row * ld + k0 + (e % PIECES) * 8) // 2
+                v = fx.Vector(
+                    bo.buffer_load(r, word, vec_width=4, dtype=T.i32, cache_modifier=cm)
+                )
             out.append((e, v))
     return out
 
 
-def _store(pieces, xs, ws, buf, bm, bn):
+@flyc.jit
+def _x_piece(live, r, word, cm):
+    """An x piece of a row below m (``live``); a row past m: zeros, no load (``pad_skip``)."""
+    v = fx.Vector.filled(4, 0, fx.Int32)
+    if live:
+        v = fx.Vector(
+            bo.buffer_load(r, word, vec_width=4, dtype=T.i32, cache_modifier=cm)
+        )
+    return v
+
+
+@flyc.jit
+def _x_store(live, v, p):
+    """An x piece into LDS when its row is below m (``live``; ``_x_zero`` cleared the rows past m)."""
+    if live:
+        fx.ptr_store(v, p)
+
+
+@flyc.jit
+def _x_zero(tid, xs, bm, d0):
+    """``pad_skip``: the x rows d0 .. of the tile (the rows past m) up to the end of their 16-row MFMA unit
+    cleared in both LDS buffers once a task: their pieces are neither loaded nor stored after this."""
+    per = 2 * (RW // 4)
+    zr = d0 + tid // per
+    if (tid < 16 * per) & (zr >= 0) & (zr < bm) & (zr < ((d0 + 15) // 16) * 16):
+        fx.ptr_store(
+            fx.Vector.filled(4, 0, fx.Int32),
+            xs
+            + ((tid % per) // (RW // 4)) * bm * RW
+            + zr * RW
+            + ((tid % per) % (RW // 4)) * 4,
+        )
+
+
+def _store(pieces, xs, ws, buf, bm, bn, wfmt=BF16, live_rows=None):
     """Write a step's pieces into LDS buffer ``buf`` (a clamped duplicate rewrites
-    the same words with the same data)."""
+    the same words with the same data). ``live_rows`` (``pad_skip``): x rows of the tile below m; past a
+    thread's first x piece the pieces of the other rows are not stored."""
     nx = len(pieces) - (bn * PIECES + THREADS - 1) // THREADS
     for j, (e, v) in enumerate(pieces):
-        lds, rows = (xs, bm) if j < nx else (ws, bn)
+        if const_expr(1 <= j < nx and live_rows is not None):
+            _x_store(
+                e // PIECES < live_rows,
+                v,
+                xs + buf * bm * RW + (e // PIECES) * RW + (e % PIECES) * 4,
+            )
+            continue
+        if const_expr(j < nx):
+            lds, rows = xs, bm
+        else:
+            lds, rows = ws, bn
+            if const_expr(wfmt != BF16):
+                v = fp8_to_bf16x8(v[0], v[1]).bitcast(fx.Int32)
         fx.ptr_store(v, lds + buf * rows * RW + (e // PIECES) * RW + (e % PIECES) * 4)
 
 
@@ -112,6 +191,26 @@ def _frag(lds, buf, rows, row, kk, lane):
             result_type=fx.Vector.make_type(4, fx.Int32),
         )
     )
+
+
+def pad_units(m, bm):
+    """Whether ``mma_tile``'s ``pad_skip`` is for a stage of m rows on bm-row tiles: one row tile that holds a
+    16-row MFMA unit with no row below m, or any row past m among the x pieces a thread loads past its first
+    (tiles of more than THREADS / PIECES rows: -1.2 us a launch at 84 and 90 rows). Not with several row
+    tiles: the full ones would only carry the branches (timed: +0.4 us a launch at 96 rows, +3.5 at 288)."""
+    return m <= bm and (bm - m >= 16 or (bm * PIECES > THREADS and m < bm))
+
+
+@flyc.jit
+def _unit_mma(live, acc_t, a, xs, buf, bm, row, kk, lane):
+    """One 16-row unit's MFMAs of a K half step (``mma_tile``'s, ``pad_skip``): made only when the unit holds
+    a row below m (``live``, the same for every lane of the wave); its accumulators stay 0 otherwise."""
+    if live:
+        xb = _frag(xs, buf, bm, row, kk, lane).bitcast(fx.BFloat16)
+        acc_t = [
+            mfma_bf16(a[b].bitcast(fx.BFloat16), xb, acc_t[b]) for b in range(len(a))
+        ]
+    return acc_t
 
 
 def mma_tile(
@@ -138,6 +237,12 @@ def mma_tile(
     cl=None,
     xcm=0,
     wrow=None,
+    wfmt=BF16,
+    w_scale=None,
+    wn_lim=None,
+    wn0=None,
+    wpre=None,
+    pad_skip=False,
 ):
     """One task: K columns k0 .. k0 + kt of the [bm, bn] tile at (m0, n0);
     ``emit(row, col, v, live)`` gets 4 output columns n0 + col .. of token
@@ -145,25 +250,58 @@ def mma_tile(
     (``tile.atomic_lin``) the tile is shuffled through the f32 LDS ``cl`` (aliasing
     xs / ws) into lane-contiguous adds instead. ``xcm``: x's load cache policy
     (CM_DEV when another XCD's CTA wrote x in this launch). ``wrow``: W row -> the row it
-    is stored at (W rows gathered from slices of one buffer)."""
+    is stored at (W rows gathered from slices of one buffer). ``wfmt`` + ``w_scale``:
+    read FP8 / FP8-shuffled W, widen into LDS, and apply the fp32 per-row scale to the
+    accumulators before emit/shuffle. ``wn_lim`` / ``wn0``: row limit and base inside
+    ``w`` when ``w`` is a sub-table of the global ``[0, n)`` output rows. ``wpre``: the
+    first K steps' W pieces already issued (``w_preload``, before the task's x wait). ``pad_skip``: a wave makes
+    no MFMA for a 16-row unit wholly past row m (zero x rows, masked outputs: the same sums everywhere else)."""
     assert wm * wn == WAVES and kt % BK == 0
     lane, wave = tid % 64, tid // 64
     tm, tn = bm // wm, bn // wn
     mt, nt = tm // 16, tn // 16
     assert mt * 16 == tm and nt * 16 == tn
     wy, wx = wave // wn, wave % wn
-    xr, wr = rsrc(x), rsrc(w)
+    xr, wr = rsrc(x, m * ldx * 2), rsrc(w)
+    w_lim = n if wn_lim is None else wn_lim
+    w_base = n0 if wn0 is None else wn0
     steps = kt // BK
     acc = [[fx.Vector.filled(4, 0.0, fx.Float32) for _ in range(nt)] for _ in range(mt)]
 
-    def loads(j):
+    def loads(j, part="xw"):
         return _loads(
-            tid, xr, ldx, m, m0, wr, ldw, n, n0, k0 + j * BK, bm, bn, xcm, wrow
+            tid,
+            xr,
+            ldx,
+            m,
+            m0,
+            wr,
+            ldw,
+            w_lim,
+            w_base,
+            k0 + j * BK,
+            bm,
+            bn,
+            xcm,
+            wrow,
+            wfmt,
+            part,
+            pad_skip,
         )
 
-    pend = [loads(j) for j in range(min(depth, steps))]
+    # pad_skip: a thread's x pieces past its first (tile rows THREADS / PIECES ..) are loaded and stored only
+    # for rows below m (timed: a branch on the first piece costs more than its load and store)
+    live_rows = None
+    if const_expr(pad_skip and bm * PIECES > THREADS):
+        live_rows = m - m0
+        _x_zero(tid, xs, bm, live_rows)
+    if const_expr(wpre is not None):
+        assert len(wpre) == min(depth, steps)
+        pend = [loads(j, "x") + wpre[j] for j in range(min(depth, steps))]
+    else:
+        pend = [loads(j) for j in range(min(depth, steps))]
     rocdl.sched_barrier(0)
-    _store(pend.pop(0), xs, ws, 0, bm, bn)
+    _store(pend.pop(0), xs, ws, 0, bm, bn, wfmt, live_rows)
     if depth < steps:
         pend.append(loads(depth))
     gpu.barrier()
@@ -175,6 +313,19 @@ def mma_tile(
                 for b in range(nt)
             ]
             for t in range_constexpr(mt):
+                if const_expr(pad_skip):
+                    acc[t] = _unit_mma(
+                        m0 + wy * tm + t * 16 < m,
+                        acc[t],
+                        a,
+                        xs,
+                        buf,
+                        bm,
+                        wy * tm + t * 16 + lane % 16,
+                        kk,
+                        lane,
+                    )
+                    continue
                 xb = _frag(xs, buf, bm, wy * tm + t * 16 + lane % 16, kk, lane).bitcast(
                     fx.BFloat16
                 )
@@ -182,11 +333,22 @@ def mma_tile(
                     acc[t][b] = mfma_bf16(a[b].bitcast(fx.BFloat16), xb, acc[t][b])
         rocdl.sched_barrier(0)
         if j + 1 < steps:
-            _store(pend.pop(0), xs, ws, 1 - buf, bm, bn)
+            _store(pend.pop(0), xs, ws, 1 - buf, bm, bn, wfmt, live_rows)
             if j + 1 + depth < steps:
                 pend.append(loads(j + 1 + depth))
             rocdl.sched_barrier(0)
             gpu.barrier()
+    if const_expr(wfmt != BF16):
+        r_sc = rsrc(w_scale)
+        for b in range_constexpr(nt):
+            col = wx * tn + b * 16 + 4 * (lane // 16)
+            sc = fx.Vector(
+                bo.buffer_load(r_sc, fx.min(n0 + col, n - 4), vec_width=4, dtype=T.f32)
+            )
+            for t in range_constexpr(mt):
+                acc[t][b] = fx.Vector.from_elements(
+                    [acc[t][b][e] * sc[e] for e in range(4)], fx.Float32
+                )
     if const_expr(lin is not None):
         _shuffle(tid, lane, wave, acc, cl, bm, bn, tm, tn, wy, wx, m0, lin)
         return
@@ -197,17 +359,63 @@ def mma_tile(
             emit(row, col, acc[t][b], None)
 
 
+def w_preload(
+    tid,
+    w,
+    ldw,
+    n,
+    n0,
+    k0,
+    kt,
+    bm,
+    bn,
+    depth=DEPTH,
+    wrow=None,
+    wfmt=BF16,
+    wn_lim=None,
+    wn0=None,
+):
+    """The W pieces of a task's first ``depth`` K steps (``mma_tile``'s ``wpre``): the
+    weights need no hand-off, so a CTA issues them before it waits for its x."""
+    wr = rsrc(w)
+    w_lim = n if wn_lim is None else wn_lim
+    w_base = n0 if wn0 is None else wn0
+    return [
+        _loads(
+            tid,
+            None,
+            0,
+            0,
+            0,
+            wr,
+            ldw,
+            w_lim,
+            w_base,
+            k0 + j * BK,
+            bm,
+            bn,
+            0,
+            wrow,
+            wfmt,
+            "w",
+        )
+        for j in range(min(depth, kt // BK))
+    ]
+
+
 _BUILDS: dict = {}
 
 
-def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="part"):
+def standalone(
+    m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="part", pre=False
+):
     """Grid (n tiles, ks, m tiles): bf16 out[m, n] at ks = 1; with ks > 1 by
     ``mode``: "part" f32 partials out[ks, m, n] that the consumer sums, "atom"
     f32 adds into a zeroed out[m, n], "atombf" packed bf16x2 adds into a zeroed
     bf16 out[m, n]; "lin" / "linbf" the same adds after an LDS shuffle, lane
     contiguous."""
     keyed = key_tuple(locals(), SOURCES)
-    key = (m, n, k, bm, bn, wm, wn, ks, depth, mode)
+    key = (m, n, k, bm, bn, wm, wn, ks, depth, mode, pre)
     if key in _BUILDS:
         return _BUILDS[key]
     kt = k // ks
@@ -228,7 +436,9 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
         ab: AbLds
         c: CLds
 
-    name = f"k31_mma_m{m}_n{n}_k{k}_t{bm}x{bn}_w{wm}x{wn}_ks{ks}_d{depth}_{mode}"
+    name = f"k31_mma_m{m}_n{n}_k{k}_t{bm}x{bn}_w{wm}x{wn}_ks{ks}_d{depth}_{mode}" + (
+        "_pre" if pre else ""
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def mma_kernel(x: Int64, w: Int64, out: Int64):
@@ -248,6 +458,7 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
         else:
             emit = None
             lin = atomic_lin(out, n, n0, m, n, mode == "linbf")
+        wpre = w_preload(tid, w, k, n, n0, sk * kt, kt, bm, bn, depth) if pre else None
         mma_tile(
             tid,
             x,
@@ -270,6 +481,7 @@ def standalone(m, n, k, bm=128, bn=128, wm=2, wn=4, ks=1, depth=DEPTH, mode="par
             depth,
             lin,
             cl,
+            wpre=wpre,
         )
 
     @flyc.jit

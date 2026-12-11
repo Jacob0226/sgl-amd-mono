@@ -7,12 +7,14 @@ the dense MLP's expert slices and the embedding and LM-head shards, and the laye
 check's top-k metric, cache poisoning, tail check and reported outputs.
 SGLang checks its declared requirements, the same way for every spec."""
 
+import contextlib
 import logging
 import math
 import sys
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import pytest
 import torch
 import triton_interpreter
@@ -39,9 +41,15 @@ GLM53 = SimpleNamespace(
     architectures=["GlmMoeDsaForCausalLM"],
 )
 # the server arguments the spec reads before load: no speculative decoding
-CFG = SimpleNamespace(page_size=None, speculative_algorithm=None)
+NO_OFFLOAD = dict(
+    enable_lmcache=False,
+    enable_flexkv=False,
+    disaggregation_decode_enable_offload_kvcache=False,
+)
+CFG = SimpleNamespace(page_size=None, speculative_algorithm=None, **NO_OFFLOAD)
 # MTP: SGLang's GLM-5.3 default draft chain (NEXTN resolves to EAGLE)
 MTP = SimpleNamespace(
+    **NO_OFFLOAD,
     page_size=None,
     speculative_algorithm="EAGLE",
     speculative_eagle_topk=1,
@@ -112,13 +120,155 @@ KINDS = ("embed", "dense", "index", "shared", "head")
 
 def test_a_step_runs_at_the_next_width():
     # a one-row launch never completes on gfx950: one row runs at width 2
-    assert [glm53._width(r) for r in glm53.ROWS] == [2, 2, 4, 4, 8, 8, 8, 8]
+    assert [glm53._width(r) for r in glm53.ROWS] == (
+        [2, 2, 4, 4] + [8] * 4 + [12] * 4 + [16] * 4
+    )
+
+
+def test_tp4_launches_take_12_rows_and_a_wider_step_runs_the_model_s_forward():
+    # TP4's 16 heads a rank: a 16-row launch outgrows the LDS
+    assert glm53.tp_widths(4) == (2, 4, 8, 12) and glm53.tp_widths(8) == glm53.WIDTHS
+    assert [glm53._width(r, glm53.tp_widths(4)) for r in range(1, 13)] == (
+        [2, 2, 4, 4] + [8] * 4 + [12] * 4
+    )
+    lm = _Lm()
+    runtimes = {(w, k): None for w in glm53.tp_widths(4) for k in KINDS}
+    built = _built(lm, {}, runtimes)
+    assert built.widths == (2, 4, 8, 12) and built.max_rows == 12
+    # 4 requests' MTP3 verify rows, and a decode step of 13 requests
+    for mode, requests, tokens in (("target_verify", 4, 4), ("decode", 13, 1)):
+        key = registry.ShapeKey(
+            forward_mode=mode, batch_size=requests, tokens_per_request=tokens
+        )
+        out = built.forward(registry.Plan(key=key), "ids", "positions", "batch")
+        assert out == "the model's forward"
+    assert len(lm.ran) == 2
+
+
+class _BuildWeights(msgspec.Struct, frozen=True):
+    """A layer's weights as the build reads them."""
+
+    shuffled: bool
+    dense: int
+    index: object
+    mxfp4: bool
+    w_r: object = None
+
+
+class _BuildRuntime:
+    def __init__(self, key, rank, group, device, epochs):
+        self.key = key
+
+    def set_deadline(self, s):
+        pass
+
+    def precompile(self):
+        pass
+
+
+# (TP size, MXFP4 experts on MXFP8 rows (GLM-5.2), the widths built) when SGLang
+# routes 1 to 16 rows
+SPEC_BUILDS = [
+    (8, False, [2, 4, 8, 12, 16]),
+    (4, False, [2, 4, 8, 12]),
+    (8, True, [2, 4, 8, 12]),
+    (4, True, [2, 4, 8, 12]),
+    # TP2 has no NATIVE_FP4_ROWS cap: its one width either way
+    (2, False, [4]),
+    (2, True, [4]),
+]
+
+
+@pytest.mark.parametrize(
+    "tp, native_fp4, widths",
+    SPEC_BUILDS,
+    ids=[f"tp{t}-{'native_fp4' if n else 'fp8'}" for t, n, _ in SPEC_BUILDS],
+)
+def test_the_build_launches_only_the_widths_of_its_tp_size_and_experts(
+    tp, native_fp4, widths
+):
+    from sgl_amd_mono.glm53.gfx950 import runner, weights
+
+    # GLM-5.2: MXFP4 experts next to bf16 dense MLPs (copied as block FP8)
+    config = SimpleNamespace(num_hidden_layers=5)
+    model = _Lm()
+    model.model.layers = [
+        SimpleNamespace(input_layernorm=SimpleNamespace(weight=torch.zeros(1)))
+    ] * 5
+
+    def layer_weights(layer, i, tp, copies):
+        return _BuildWeights(
+            shuffled=True,
+            dense=4 if i < 3 else 0,
+            index="ix" if i < 4 else None,
+            mxfp4=native_fp4 and i >= 3,
+        )
+
+    vocab_rows = 154880 // tp
+    built_keys = []
+    ctx = SimpleNamespace(widths=glm53.ROWS, deadline_s=60.0, copies={})
+    with contextlib.ExitStack() as stack:
+        for p in (
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(
+                    tp_size=tp, tp_rank=0, tp_group=SimpleNamespace(cpu_group=None)
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_model",
+                return_value=SimpleNamespace(kv_cache_dtype="auto"),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.process_model_config",
+                return_value=SimpleNamespace(context_len=202752),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_device",
+                return_value=SimpleNamespace(watchdog_timeout=1200),
+            ),
+            mock.patch.object(weights, "layer_weights", layer_weights),
+            mock.patch.object(
+                weights, "rope_tables", lambda *a: (torch.zeros(202752, 1),) * 2
+            ),
+            mock.patch.object(
+                weights, "embedding", lambda *a: torch.zeros(vocab_rows, 1)
+            ),
+            mock.patch.object(
+                weights,
+                "head_weights",
+                lambda *a: SimpleNamespace(w_head=torch.zeros(vocab_rows, 1)),
+            ),
+            mock.patch.object(runner, "Glm53Runtime", _BuildRuntime),
+            mock.patch.object(
+                runner, "Glm53LayerOp", lambda rt, w, n: built_keys.append(rt.key)
+            ),
+            mock.patch.object(runner, "Glm53HeadOp", lambda rt, w: None),
+        ):
+            stack.enter_context(p)
+        built = glm53._build(model, config, ctx)
+    assert list(built.widths) == widths and built.max_rows == widths[-1]
+    assert sorted({k.rows for k in built_keys}) == widths
+    # only the MoE launches take MXFP4 experts on MXFP8 rows
+    moe = [k for k in built_keys if not k.dense]
+    assert moe and all(k.native_fp4 == native_fp4 for k in moe)
+    assert not any(k.native_fp4 for k in built_keys if k.dense)
+    # a step past the widths runs the model's forward
+    key = registry.ShapeKey(
+        forward_mode="decode", batch_size=widths[-1] + 1, tokens_per_request=1
+    )
+    if key.rows <= max(glm53.ROWS):
+        assert built.forward(registry.Plan(key=key), "ids", "pos", "batch") == (
+            "the model's forward"
+        )
 
 
 def test_tp2_runs_steps_of_up_to_four_rows_at_width_four():
-    # TP2 builds width 4 only (its 2-row indexer launch faults); TP4 and TP8 keep WIDTHS
+    # TP2 builds width 4 only (its 2-row indexer launch faults); TP4 stops at 12 rows
+    # and TP8 keeps WIDTHS
     assert glm53.tp_widths(2) == (4,)
-    assert glm53.tp_widths(4) == glm53.tp_widths(8) == glm53.WIDTHS
+    assert glm53.tp_widths(4) == (2, 4, 8, 12)
+    assert glm53.tp_widths(8) == glm53.WIDTHS
     assert [glm53._width(r, glm53.tp_widths(2)) for r in (1, 2, 3, 4)] == [4] * 4
 
 
@@ -126,7 +276,7 @@ def test_tp2_runs_steps_of_up_to_four_rows_at_width_four():
     "R, tokens", [(5, 1), (8, 1), (2, 4)], ids=["5 decode", "8 decode", "2x4 verify"]
 )
 def test_a_step_past_the_built_widths_runs_the_model_s_forward(R, tokens):
-    # a width-4 build (TP2): SGLang still routes up to 8 rows, and a wider step runs
+    # a width-4 build (TP2): SGLang still routes up to 16 rows, and a wider step runs
     # SGLang's forward
     lm = _Lm()
     built = _built(lm, {}, {(4, k): None for k in KINDS})
@@ -309,6 +459,22 @@ def test_the_layer_check_poisons_only_this_steps_index_scales():
     # the FP8 values stay, so only the scale of a key read from the cache changes
     values = slice(0, check.INDEX_VALUE_BYTES)
     assert torch.equal(pages[:, values], before[:, values])
+
+
+@pytest.mark.parametrize(
+    "offload, refused",
+    [
+        (None, False),
+        ("enable_lmcache", True),
+        ("enable_flexkv", True),
+        ("disaggregation_decode_enable_offload_kvcache", True),
+    ],
+)
+def test_hicache_is_the_kv_offload_served(offload, refused):
+    assert registry.Feature.KV_OFFLOAD in glm53.SPEC.features
+    cfg = SimpleNamespace(**{**vars(MTP), **({offload: True} if offload else {})})
+    reasons = glm53._config_disable_reasons(cfg, GLM53)
+    assert reasons == (["KV offload other than HiCache"] if refused else [])
 
 
 def test_config_reasons_name_each_mismatch():
@@ -833,6 +999,37 @@ def test_the_dense_check_reads_the_launch_s_o_proj_partials():
         # (epoch x 3 + layer) & 1 picks slot 0 for (4, 0) and (5, 1), slot 1 for (4, 1)
         want = parts.view(torch.bfloat16).float().view(tp, width, HIDDEN)[:, :S].sum(0)
         assert torch.equal(got, want), (epoch, layer)
+
+
+def test_the_dense_check_reads_owner_rank_partials_on_long_rows(monkeypatch):
+    # above 4 rows at TP8 only tile t's owner rank t % 8 holds the tile's partials;
+    # the other ranks' regions hold the owner's result (NaN here)
+    import sglang.srt.distributed.communication_op as comm
+
+    from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+    from sgl_amd_mono.glm53.gfx950.tiles import ROW_TILE
+
+    tp, width, S = 8, 8, 5
+    monkeypatch.setattr(comm, "tensor_model_parallel_all_reduce", lambda t: t)
+    parts = torch.randn(tp, width, HIDDEN).bfloat16()
+    owner = torch.arange(HIDDEN) // ROW_TILE % tp
+    total = torch.zeros(S, HIDDEN)
+    for rank in range(tp):
+        held = torch.where(owner == rank, parts, float("nan")).view(torch.int32)
+        slot = torch.stack([held.view(-1), torch.full_like(held.view(-1), 7)], 1)
+        rt = SimpleNamespace(
+            epoch=torch.tensor([0]),
+            key=SimpleNamespace(tp=tp, launches_per_step=1),
+            width=width,
+            rank=rank,
+            sy={"attn": 0, "_part_stride": slot.numel() * 4},
+            peer=SimpleNamespace(bytes=slot.view(torch.uint8).view(-1)),
+        )
+        total += check.launch_o_proj(SimpleNamespace(rt=rt, layer=0), S)
+    want = torch.zeros(S, HIDDEN)
+    for part in parts[:, :S].float():
+        want += part
+    assert torch.equal(total, want)
 
 
 def test_the_tail_check_catches_a_wrong_final_norm(monkeypatch, caplog):

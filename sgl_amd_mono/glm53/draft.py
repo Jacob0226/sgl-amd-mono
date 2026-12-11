@@ -294,10 +294,12 @@ class _Draft:
         if R < 1:
             return None
         if mode.is_draft_extend_v2():
-            # only at a built width: at TP2 (width 4 only) a 1-request extend of 2
-            # draft tokens is 2 rows, and runs SGLang's path
-            if n == R * self.extend_rows and n in self.extend_widths:
-                return "index", n
+            # at the next kernel width, if it is built: at TP2 (width 4 only) a
+            # 1-request extend of 2 draft tokens is 2 rows, and runs SGLang's path
+            if n == R * self.extend_rows and n <= self.max_extend:
+                W = target._width(n)
+                if W in self.extend_widths:
+                    return "index", W
             return None
         if mode.is_decode() and n == R and n <= self.max_decode:
             # a draft decode that samples its proposal (under rejection sampling, a
@@ -575,12 +577,17 @@ def _build(model, hf_config, ctx):
     kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
     allowed = target.tp_widths(p.tp_size)
     cap = max(allowed)
-    # a TP size with its own widths extends only at them
-    extend_widths = sorted(
-        w
-        for w in ctx.widths
-        if w <= cap and (p.tp_size not in target.TP_WIDTHS or w in allowed)
-    )
+    # SGLang routes every multiple of the draft tokens. A TP size whose widths are
+    # the leading ones extends at any rows up to its cap; one whose widths are not
+    # (TP2 builds width 4 alone) extends at its widths only. The target's
+    # native_fp4 cap does not apply: the NextN layer's experts are not native_fp4
+    # (nextn below)
+    if allowed == tuple(w for w in target.WIDTHS if w <= cap):
+        extend_rows = [r for r in sorted(ctx.widths) if r <= cap]
+    else:
+        extend_rows = [w for w in sorted(ctx.widths) if w in allowed]
+    # as the target's verify steps: rows that are not a kernel width run at the next one
+    extend_widths = sorted({target._width(r) for r in extend_rows})
     # a draft decode step of 5 to 8 rows runs SGLang's path: the NextN shared launch
     # at 8 rows faulted in a kernel check (a process of several launches, not alone)
     decode_widths = [w for w in allowed if w <= 4]
@@ -656,7 +663,7 @@ def _build(model, hf_config, ctx):
         "to %d rows run the NextN launches, routed by the spec's wrapper of the "
         "draft's forward; each key logs 'runs the MTP draft step' at its first launch",
         SPEC.name,
-        extend_widths or "no",
+        extend_rows or "no",
         max(decode_widths),
     )
     return draft
@@ -669,7 +676,7 @@ SPEC = MonoSpec(
             widths=target.ROWS, tp_sizes=target.TP_SIZES, resident_blocks=BLOCKS
         )
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     # the launcher checks the target's requirements; the draft-step wrapper checks
     # a draft step's attention backend against these
     requires=Requirements(attention_backends=DRAFT_ATTENTION_BACKENDS),

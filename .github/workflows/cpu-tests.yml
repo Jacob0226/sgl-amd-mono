@@ -1,9 +1,11 @@
 name: CPU Tests
 
-# The first stage of the AMD PR test: every test under test/unit (the SGLang
-# contract, each model's spec logic, the copied-code digests, layouts) on a
-# GitHub-hosted CPU runner. It runs on every push to a PR, with no label, and
-# pr-test-amd.yml waits for its verdict on the PR's head before any GPU job starts.
+# unit-tests on a GitHub-hosted CPU runner: every test under test/unit (the SGLang
+# contract, each model's spec logic, the copied-code digests, layouts) that runs
+# without AITER and a GPU, against the SGLang source of the newest ROCm image. It
+# runs on every push to a PR, with no label: a fast first look. The verdict is
+# unit-tests in `test (common)`, which runs all of test/unit in the SGLang image
+# (pr-test-amd.yml, the run-ci label).
 # A test that fails on the PR's merge-base too, the same way, is the base branch's
 # and does not fail it (scripts/ci/cpu_tests.py). See scripts/ci/README.md.
 
@@ -20,8 +22,8 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  static-checks:
-    name: static-checks (unit + sglang contract)
+  unit-tests:
+    name: unit-tests (CPU)
     runs-on: ubuntu-latest
     # two runs of test/unit (cpu_tests.py gives each 30 min) after the install
     timeout-minutes: 90
@@ -57,7 +59,7 @@ jobs:
           git -C pr worktree add -q --detach ../base "$base"
           echo "base: $(git -C base log -1 --format='%h %s')"
 
-      # The SGLang the GPU stages test against: the commit inside the newest ROCm
+      # The SGLang the GPU jobs test against: the commit inside the newest ROCm
       # image, the one the PR test's plan picks (scripts/ci/image_sglang.py)
       - name: The SGLang commit of the newest ROCm image
         id: sglang

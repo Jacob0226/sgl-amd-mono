@@ -8,16 +8,14 @@
 # Per model: one owner for its spec, forward, kernels and tests. Each new
 # model's PR adds its line.
 **/*deepseek_v4* @1am9trash @RolaoDenthu
-**/*deepseek_v41* @kkHuang-amd
+**/*deepseek_v41* @kkHuang-amd @1am9trash
 **/*glm53* @jhinpan @Jacob0226
 **/*glm53_flash* @jhinpan @Jacob0226
 **/*kimi_k3* @billishyahao @kevin-mii
 **/*kimi_k31* @kkHuang-amd @kevin-mii
 **/*minimax_m3* @zijiecode
-**/*minimax_m31* @kevin-mii
-**/*muse_spark* @zijiecode @RolaoDenthu
-sgl_amd_mono/qwen35_a17b/ @yichiche
-**/*qwen35_a17b* @yichiche
-**/*qwen38_a95b_mxfp4* @yichiche
-**/*qwen38_flash_next* @yichiche
-**/*qwen3_8_dense* @yichiche
+**/*minimax_m31* @kevin-mii @zijiecode
+**/*muse_spark* @zijiecode @1am9trash @RolaoDenthu
+**/*qwen35* @yichiche
+**/*qwen38* @yichiche @chuyeh-amd
+**/*qwen4* @yichiche @chuyeh-amd

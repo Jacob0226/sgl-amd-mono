@@ -21,6 +21,8 @@ from chain_bench import EPS, attn_res_ref
 from gemm_coll_bench import graph_us
 from pre_attn_bench import kda_ref, win_bufs, win_ref
 
+from sgl_amd_mono.kimi_k31.opt import OPT_GRAM_CACHE
+
 TP = 8
 SETS = 3
 BF = torch.bfloat16
@@ -54,21 +56,24 @@ NCAP, CAP_SLOT = (
 
 
 def rel(a, b):
+    if not b.any():  # an all-zero reference (--ties): the output must be zero too
+        return float(a.any())
     e = ((a.float() - b.float()).norm() / b.float().norm()).item()
     return e if e == e else float("inf")
 
 
-def timeline(pl, scratch, m, rank):
+def timeline(pl, scratch, m, rank, slots=1, last=0):
     """The last replayed launch's marks over every rank's CTAs: first / median / last, us from that rank's
-    earliest CTA start (the GPUs' clocks are not aligned)."""
+    earliest CTA start (the GPUs' clocks are not aligned). ``slots`` > 1 (K31_TL_SLOTS=1): the build keeps a
+    record a launch slot; the last launch's is ``last``, and K31_TL_DUMP also saves every slot's raw ticks."""
     from sgl_amd_mono.common.plan import BLOCKS
     from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
 
     o = pl.scratch_offsets[0]["tl"]
     tl = (
-        scratch[o : o + BLOCKS * lay.TL_POINTS * 8]
+        scratch[o : o + slots * BLOCKS * lay.TL_POINTS * 8]
         .view(torch.int64)
-        .view(BLOCKS, lay.TL_POINTS)
+        .view(slots, BLOCKS, lay.TL_POINTS)
         .clone()
     )
     every = [torch.empty_like(tl) for _ in range(TP)]
@@ -76,12 +81,18 @@ def timeline(pl, scratch, m, rank):
     if rank != 0:
         return
     t = torch.stack(every).cpu()
+    if slots > 1 and os.environ.get("K31_TL_DUMP"):
+        torch.save(t, f"{os.environ['K31_TL_DUMP']}_m{m}_slots.pt")
+    t = t[:, last]
     t0 = torch.stack([t[r, :, 0][t[r, :, 0] > 0].min() for r in range(TP)]).view(
         TP, 1, 1
     )
     t = torch.where(t > 0, t - t0, torch.full_like(t, -1))
+    if os.environ.get("K31_TL_DUMP"):
+        # every rank's [CTA, mark] ticks (10 ns from the rank's first CTA start), for a per-CTA reading
+        torch.save(t, f"{os.environ['K31_TL_DUMP']}_m{m}.pt")
     print(f"timeline m {m}: mark  CTAs  first  median  last (us)", flush=True)
-    for k, name in enumerate(lay.MARKS):
+    for k, name in enumerate(lay.MARKS + lay.mf.FINE_MARKS):
         v = t[..., k]
         v = v[v >= 0].double() / 100.0
         if v.numel():
@@ -89,7 +100,7 @@ def timeline(pl, scratch, m, rank):
                 f"  {k:2d} {name:11s} {v.numel():5d} {v.min():7.1f} {v.median():7.1f} {v.max():7.1f}",
                 flush=True,
             )
-    ends = [t[r, :, -1].max().item() / 100.0 for r in range(TP)]
+    ends = [t[r, :, lay.TL_FINE - 1].max().item() / 100.0 for r in range(TP)]
     print("  end by rank: " + " ".join(f"{e:5.1f}" for e in ends), flush=True)
 
 
@@ -168,21 +179,43 @@ def sort_check_aux16(m, nl, tk_ids, tk_w, moe_out, sortb, rank):
     return bad
 
 
-def run(args, m, rank, dev, cpu):
-    from sgl_amd_mono.common import guard
-    from sgl_amd_mono.common.peer import PeerBuffer
-    from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
-    from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
-    from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
-    from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
+def _prefix_capture_is_exact(*, cap_view, mid) -> bool:
+    # prefix capture emits the kernel's own mid slice unchanged; compare bits,
+    # since torch.equal treats +0 and -0 as equal
+    parts = [torch.empty_like(mid) for _ in range(TP)]
+    dist.all_gather(parts, mid.contiguous())
+    full = torch.cat(parts, dim=-1)
+    return torch.equal(cap_view.view(torch.int16), full.view(torch.int16))
 
-    L, nl, step, nf, nbk = args.L, args.launches, args.step, args.nf, args.nbk
-    nva, nvm, wa = args.nvb_a, args.nvb_m, args.write_a
-    sl = H // TP
-    cols = slice(rank * sl, (rank + 1) * sl)
+
+def _passes(e, *, restart) -> bool:
+    # end to end a top-16 flips where the 16th / 17th keys are closer than the
+    # upstream rounding; the routing itself must match on its own logits exactly
+    # restart: h is the attention output alone (no prefix), so it carries core's error undiluted
+    return (
+        e[0] < 1e-2
+        and e[1] < (3e-2 if restart else 1e-2)
+        and e[2] < 3e-2
+        and e[3] < 3e-2
+        and e[4] < 3e-2
+        and e[5] < (2e-3 if restart else 1e-3)
+        and e[8] == 0
+        and e[9] < 1e-5
+        and e[10] < 1e-2
+        and e[11] < 1e-2
+        and e[12] == 0
+        and e[13] == 0
+    )
+
+
+def arm_cfg(args, m, lay, opt):
+    """The tile configs of option word ``opt`` (its tile-config bits), then the --inp .. --sdown overrides."""
+    from sgl_amd_mono.kimi_k31.gfx950.chain import Gemm
     from sgl_amd_mono.kimi_k31.wide import cfg_rows
 
-    cfg = lay.LayerCfg(*(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(m, L)))
+    cfg = lay.LayerCfg(
+        *(Gemm(*(int(v) for v in c.split(":"))) for c in cfg_rows(m, args.L, opt))
+    )
     for st in ("up", "inp", "oproj", "front", "sdown"):
         ovr = (
             dict(kv.split("=") for kv in getattr(args, st).split(","))
@@ -191,6 +224,104 @@ def run(args, m, rank, dev, cpu):
         )
         if str(m) in ovr:
             setattr(cfg, st, Gemm(*(int(v) for v in ovr[str(m)].split(":"))))
+    return cfg
+
+
+def arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs):
+    """--arms: the ``opt`` words as arms of one process, on the same buffers: ``--passes`` timings an arm,
+    the arms interleaved (us a launch, mean over ranks). Every arm's outputs (``outs``) are compared with the
+    first arm's bit for bit: meaningful with ``--det`` (else the split-K merges differ from run to run)."""
+    opts = [int(v) for v in args.arms.split(",")]
+    graphs, snaps = [], []
+    for o in opts:
+        la, pla = lay.kda_layer(
+            m, arm_cfg(args, m, lay, o), L=args.L, nf=nf, **build, opt=o
+        )
+        if o & OPT_GRAM_CACHE:
+            # the launches read one bank here (run()), as a step's do: ``build``'s launch fills the cache, the
+            # timed one is a later launch of the step (--gc a,m: the snapshots cached before its two seams;
+            # default all of them)
+            one(0, launch=la)
+            torch.cuda.synchronize()
+            dist.barrier()
+            gc = (
+                tuple(int(v) for v in args.gc.split(","))
+                if args.gc
+                else (build["nvb_a"], build["nvb_m"])
+            )
+            la, pla = lay.kda_layer(
+                m,
+                arm_cfg(args, m, lay, o),
+                L=args.L,
+                nf=nf,
+                **{**build, "gram_cached": gc},
+                opt=o,
+            )
+        # an arm with other tiles lays the shared buffers out its own way, inside the same halves
+        assert pla.peer_offsets[1] <= build["half_bytes"], o
+
+        def fn(i, la=la):
+            one(i, launch=la)
+
+        for i in range(nl):
+            fn(i)
+        torch.cuda.synchronize()
+        graphs.append(graph_us(fn, nl)[0])
+        torch.cuda.synchronize()
+        dist.barrier()
+        snaps.append({k: v.clone() for k, v in outs.items()})
+    diff = torch.tensor(
+        [
+            sum(
+                int((s[k].view(torch.uint8) != snaps[0][k].view(torch.uint8)).sum())
+                for k in outs
+            )
+            for s in snaps
+        ],
+        device=dev,
+    )
+    dist.all_reduce(diff)
+    us = torch.zeros(len(opts), args.passes, device=dev)
+    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    reps = 20
+    for p_ in range(args.passes):
+        for a, g in enumerate(graphs):
+            g.replay()
+            torch.cuda.synchronize()
+            dist.barrier()
+            e0.record()
+            for _ in range(reps):
+                g.replay()
+            e1.record()
+            torch.cuda.synchronize()
+            us[a, p_] = e0.elapsed_time(e1) * 1000 / (reps * nl)
+    every = [torch.empty_like(us) for _ in range(TP)]
+    dist.all_gather(every, us)
+    mean = torch.stack(every).mean(0)
+    if rank == 0:
+        for a, o in enumerate(opts):
+            print(
+                f"arms m {m:3d} opt {o:3d}: "
+                + " ".join(f"{v:6.1f}" for v in mean[a].tolist())
+                + f"  median {mean[a].median():6.1f}"
+                + f"  bytes differing from arm 0 (all ranks, {len(outs)} outputs): {int(diff[a])}",
+                flush=True,
+            )
+    return not args.det or int(diff.sum()) == 0
+
+
+def run(args, m, rank, dev, cpu):
+    from sgl_amd_mono.common import guard
+    from sgl_amd_mono.common.peer import PeerBuffer
+    from sgl_amd_mono.kimi_k3.gfx950.attention import kda as k1
+    from sgl_amd_mono.kimi_k31.gfx950 import layer as lay
+    from sgl_amd_mono.kimi_k31.gfx950 import pre_attn as pa
+
+    L, nl, step, nf, nbk = args.L, args.launches, args.step, args.nf, args.nbk
+    nva, nvm, wa = args.nvb_a, args.nvb_m, args.write_a
+    sl = H // TP
+    cols = slice(rank * sl, (rank + 1) * sl)
+    cfg = arm_cfg(args, m, lay, args.opt)
     cap = args.capture
     from sgl_amd_mono.kimi_k31.gfx950.stages import moe_front as mf
 
@@ -202,11 +333,9 @@ def run(args, m, rank, dev, cpu):
         if args.front_map
         else None
     )
-    launch, pl = lay.kda_layer(
-        m,
-        cfg,
-        L,
-        nf,
+    tl_slots = (step if os.environ.get("K31_TL_SLOTS") else 1) if args.timeline else 0
+    tl_mode = ("slots" if tl_slots > 1 else True) if args.timeline else False
+    build = dict(
         nvb_a=nva,
         nvb_m=nvm,
         write_a=wa,
@@ -217,17 +346,42 @@ def run(args, m, rank, dev, cpu):
         capture=cap,
         t1=not args.no_t1,
         restart=args.restart,
-        timeline=args.timeline,
+        timeline=tl_mode,
         front_rows=front_rows,
         up_norm=args.up_norm,
         sort=args.sort,
     )
+    # every arm's launch shares the buffers: the largest half, scratch and counter block of them all
+    arm_opts = [int(v) for v in args.arms.split(",")] if args.arms else []
+    # OPT_GRAM_CACHE: the checked launch is a step's first (nothing cached before its attention seam; its MLP
+    # seam reads what that one stored), right on any inputs
+    any_gc = any(o & OPT_GRAM_CACHE for o in [args.opt] + arm_opts)
+    build["gram_cached"] = (0, nva + int(wa))
+    arm_cfgs = [cfg] + [arm_cfg(args, m, lay, o) for o in arm_opts]
+    arm_pls = [
+        lay.plan(
+            m,
+            c,
+            L,
+            nva,
+            nvm,
+            nf,
+            cap,
+            tl_slots,
+            any_gc,
+            lay.tail_groups(m, c, nf, args.sort, o),
+        )[0]
+        for c, o in zip(arm_cfgs, [args.opt] + arm_opts)
+    ]
+    build["half_bytes"] = max(p.peer_offsets[1] for p in arm_pls)
+    launch, pl = lay.kda_layer(m, cfg, L, nf, **build, opt=args.opt)
     if rank == 0 and args.plan:
         print(pl.describe(), flush=True)
-    peers = PeerBuffer(pl.peer_bytes(), cpu, rank, TP, dev)
+    peers = PeerBuffer(2 * build["half_bytes"] + guard.FLAG_BYTES, cpu, rank, TP, dev)
     peers.bytes.zero_()
     epoch = torch.zeros(guard.GUARD_WORDS, dtype=torch.int32, device=dev)
-    ticks = guard.deadline_ticks(10.0)
+    # as dsa_post_bench: a rank still compiling its first launch (a loaded box) is not a hung peer
+    ticks = guard.deadline_ticks(120.0)
     lo = ticks & 0xFFFFFFFF
     epoch[guard.GUARD_DEADLINE] = lo - (1 << 32) if lo >= 1 << 31 else lo
     epoch[guard.GUARD_DEADLINE + 1] = ticks >> 32
@@ -248,6 +402,16 @@ def run(args, m, rank, dev, cpu):
     cw_m = (ln["sm"].float() * wp["m"].float()).contiguous()
     w_ip = (torch.randn(k1.NPROJ, H, generator=g, device=dev) / H**0.5).to(BF)
     wo = (torch.randn(H, KO, generator=g, device=dev) / KO**0.5).to(BF)
+    if args.det:
+        # every split-K GEMM gets zeros past its first K piece (the seams' norm weights, o_proj's weight
+        # columns, the latent partials below): the other pieces add exact zeros, so the merges no longer
+        # depend on the order the pieces arrive in and a launch's outputs are the same bits every run
+        ln["in"][H // cfg.inp.ks :] = 0
+        ln["post"][H // cfg.front.ks :] = 0
+        wo[:, KO // cfg.oproj.ks :] = 0
+    if args.ties:
+        # a zero MoE front input and no bias: every expert's key is the same, the tie order alone picks
+        ln["post"].zero_()
     wf = (torch.randn(nf, H, generator=g, device=dev) / H**0.5).to(BF)
     wf_dev = wf
     if front_rows is not None:
@@ -257,6 +421,8 @@ def run(args, m, rank, dev, cpu):
         wf_dev[:n_sgu] = wf[mf.E_R + mf.L_R :]
     w_sd = (torch.randn(H, SI, generator=g, device=dev) / SI**0.5).to(BF)
     bias = (torch.randn(E, generator=gs, device=dev) * 0.05).contiguous()
+    if args.ties:
+        bias.zero_()
     w_up_r = pa.fold_up(w_up, w_n, rank)
     bias_dev = bias
     if args.up_norm:
@@ -317,6 +483,8 @@ def run(args, m, rank, dev, cpu):
     for s in range(SETS):
         gb = torch.Generator(device=dev).manual_seed(300 + s)
         lat_p = (torch.randn(nl, m, LAT, generator=g, device=dev) * 0.3).to(BF)
+        if args.det:
+            lat_p[..., LAT // cfg.up.ks :] = 0
         sh_p = (torch.randn(nl, m, H, generator=g, device=dev) * 0.3).to(BF)
         prefix = torch.randn(nl, m, H, generator=gb, device=dev).to(BF)
         prefix_l = prefix
@@ -325,14 +493,17 @@ def run(args, m, rank, dev, cpu):
             prefix_l = prefix.clone()
             prefix_l[:, m - args.pfx_short :] = float("nan")
         bk = torch.randn(nl, m, nbk, H, generator=gb, device=dev).to(BF)
-        lat = lat_p.float()
-        dist.all_reduce(lat)
-        lat_n = F.rms_norm(lat.to(BF).float(), (LAT,), w_n.float(), 1e-5).to(BF)
-        sh = sh_p.float()
-        dist.all_reduce(sh)
-        mid = (
-            (sh + lat_n.float() @ w_up.float().T).to(BF).float() + prefix.float()
-        ).to(BF)
+        if args.no_t1:
+            mid = prefix
+        else:
+            lat = lat_p.float()
+            dist.all_reduce(lat)
+            lat_n = F.rms_norm(lat.to(BF).float(), (LAT,), w_n.float(), 1e-5).to(BF)
+            sh = sh_p.float()
+            dist.all_reduce(sh)
+            mid = (
+                (sh + lat_n.float() @ w_up.float().T).to(BF).float() + prefix.float()
+            ).to(BF)
         xa = attn_res_ref(mid, bk, nva, ln["sa"], wp["a"], ln["in"])
         ip = (xa.float() @ w_ip.float().T).to(BF)
         cr = torch.stack(
@@ -391,14 +562,22 @@ def run(args, m, rank, dev, cpu):
                     win=torch.stack(
                         [win_ref(ip[i], conv0, sc, ai, k1, L) for i in range(nl)]
                     ),
-                    cap=mixed_ref(mid, bk, nva, ln["sa"], wp["a"]),
+                    cap=(
+                        mid
+                        if cap == "prefix"
+                        else mixed_ref(mid, bk, nva, ln["sa"], wp["a"])
+                    ),
                 ),
                 ids=ids.sort(-1).values,
                 wts=wts.gather(-1, ids.sort(-1).indices),
             )
         )
     cur = {k: sets[0][k].clone() for k in ("lat_p", "sh_p", "prefix", "bank")}
-    mid = torch.zeros(nl, m, sl, dtype=BF, device=dev)
+    mid = (
+        sets[0]["ref"]["mid"].clone()
+        if args.no_t1
+        else torch.zeros(nl, m, sl, dtype=BF, device=dev)
+    )
     pout = torch.zeros(
         nl, m, H, dtype=BF, device=dev
     )  # the launch writes its columns of full rows
@@ -447,14 +626,20 @@ def run(args, m, rank, dev, cpu):
     aux = torch.zeros(nl, m, NCAP * H, dtype=BF, device=dev)
     logits_out = torch.zeros(nl, m, E, device=dev)
     cap_view = aux[..., CAP_SLOT * H : (CAP_SLOT + 1) * H]
-    cnt = zeros("cnt", (lay.counters(m, cfg, nf),), torch.int32)
-    scratch = zeros("scratch", (pl.scratch_bytes(),), torch.uint8)
+    cnt = zeros("cnt", (max(lay.counters(m, c, nf) for c in arm_cfgs),), torch.int32)
+    scratch = zeros("scratch", (max(p.scratch_bytes() for p in arm_pls),), torch.uint8)
     pa_ = peers.addresses.data_ptr()
     assert nl % step == 0
+    # --wsets N: launch i reads weight copy i % N (same values; N x 160 MB past the MALL = cold weights as in serving)
+    wsets = [(w_up_r, w_ip, wo, wf_dev, w_sd)] + [
+        tuple(t.clone() for t in (w_up_r, w_ip, wo, wf_dev, w_sd))
+        for _ in range(args.wsets - 1)
+    ]
 
-    def one(i, sb=None):
+    def one(i, sb=None, launch=launch):
         if i % step == 0:
             epoch[0].add_(1)
+        w_up_r, w_ip, wo, wf_dev, w_sd = wsets[i % len(wsets)]
         launch(
             cur["lat_p"][i].data_ptr(),
             cur["sh_p"][i].data_ptr(),
@@ -523,10 +708,13 @@ def run(args, m, rank, dev, cpu):
         mid=0.0, h=0.0, core=0.0, latent=0.0, sh=0.0, w=0.0, w_own=0.0, cap=0.0, win=0.0
     )
     id_bad, id_rows, own_bad = 0, 0, 0
+    cap_bits_bad = 0.0  # a prefix capture that differs from mid in any bit
     for r in range(max(args.reps_check, SETS)):
         s = sets[r % SETS]
         for k in cur:
             cur[k].copy_(s[k])
+        if args.no_t1:
+            mid.copy_(s["ref"]["mid"])
         conv.copy_(conv0.unsqueeze(0).expand_as(conv))
         graph.replay()
         for k, got in (
@@ -550,6 +738,10 @@ def run(args, m, rank, dev, cpu):
         )  # the unused row
         if cap:
             worst["cap"] = max(worst["cap"], rel(cap_view, s["ref"]["cap"]))
+            if cap == "prefix" and not _prefix_capture_is_exact(
+                cap_view=cap_view, mid=mid
+            ):
+                cap_bits_bad = 1.0
             others = torch.cat(
                 [aux[..., : CAP_SLOT * H], aux[..., (CAP_SLOT + 1) * H :]], dim=-1
             )
@@ -565,7 +757,7 @@ def run(args, m, rank, dev, cpu):
                 worst["w"], rel(tk_w.gather(-1, order)[same], s["wts"][same])
             )
         # the routing alone: the last launch's own gathered logits (its half of the peer buffer)
-        offs, half = pl.peer_offsets
+        offs, half = pl.peer_offsets[0], build["half_bytes"]
         par = (int(epoch[0]) * step + (nl - 1) % step) % 2
         o = par * half + offs["rgat"]
         lg = peers.bytes[o : o + m * E * 4].view(torch.float32).view(m, E)
@@ -593,6 +785,31 @@ def run(args, m, rank, dev, cpu):
         torch.cuda.synchronize()
         dist.barrier(group=cpu)
     torch.cuda.synchronize()
+    if args.dump:
+        # the last replay's outputs, for a bit-for-bit comparison between builds (--det)
+        torch.save(
+            {
+                k: v.cpu()
+                for k, v in dict(
+                    mid=mid,
+                    pout=pout,
+                    core=core,
+                    lat_out=lat_out,
+                    sh_out=sh_out,
+                    tk_ids=tk_ids,
+                    tk_w=tk_w,
+                    logits_out=logits_out,
+                    conv_win=conv_win,
+                    # past 64 rows the aux16 sort scatters an expert's pairs in the order its atomics land
+                    **(
+                        {}
+                        if args.sort == "aux16" and m > mf.SORT_MAX_ROWS
+                        else {"sort": sortb}
+                    ),
+                ).items()
+            },
+            f"{args.dump}_m{m}_r{rank}.pt",
+        )
 
     stats = torch.tensor(
         [
@@ -608,42 +825,57 @@ def run(args, m, rank, dev, cpu):
             worst["w_own"],
             worst["cap"],
             worst["win"],
+            float(sort_bad),
+            cap_bits_bad,
         ],
         device=dev,
     )
     every = [torch.empty_like(stats) for _ in range(TP)]
     dist.all_gather(every, stats)
+    e = torch.stack(every).max(0).values.tolist()
+    ok = _passes(e, restart=args.restart)
+    capture_summary = ""
+    if cap:
+        capture_summary = f" capture {e[10]:.2e}"
+    if cap == "prefix":
+        capture_summary += " bit-exact " + ("yes" if e[13] == 0 else "NO")
     if rank == 0:
-        e = torch.stack(every).max(0).values.tolist()
-        # end to end a top-16 flips where the 16th / 17th keys are closer than the
-        # upstream rounding; the routing itself must match on its own logits exactly
-        # restart: h is the attention output alone (no prefix), so it carries core's error undiluted
-        rs = args.restart
-        ok = (
-            e[0] < 1e-2
-            and e[1] < (3e-2 if rs else 1e-2)
-            and e[2] < 3e-2
-            and e[3] < 3e-2
-            and e[4] < 3e-2
-            and e[5] < (2e-3 if rs else 1e-3)
-            and e[8] == 0
-            and e[9] < 1e-5
-            and e[10] < 1e-2
-            and e[11] < 1e-2
-        )
         print(
             f"layer m {m:3d} L {L} nvb a{nva}{'w' if wa else ''} m{nvm}  rel_l2 mid {e[0]:.2e} h {e[1]:.2e} core "
             f"{e[2]:.2e} windows {e[11]:.2e} latent {e[3]:.2e} shared {e[4]:.2e} topk_w {e[5]:.1e} topk rows differing {e[6]:.2%} "
-            f"(own logits: {int(e[8])} rows, w {e[9]:.1e}){f' capture {e[10]:.2e}' if cap else ''}  "
+            f"(own logits: {int(e[8])} rows, w {e[9]:.1e}){capture_summary}  "
             f"us: layer {e[7]:6.1f}  {'PASS' if ok else 'FAIL'}",
             flush=True,
         )
     if args.timeline:
-        timeline(pl, scratch, m, rank)
+        timeline(pl, scratch, m, rank, tl_slots, (nl - 1) % step)
+    if args.arms:
+        outs = dict(
+            mid=mid,
+            pout=pout,
+            core=core,
+            lat_out=lat_out,
+            sh_out=sh_out,
+            tk_ids=tk_ids,
+            tk_w=tk_w,
+            logits_out=logits_out,
+            conv_win=conv_win,
+            ip_buf=ip_buf,
+            sort=sortb,
+            aux=aux,
+        )
+        if args.sort == "aux16" and m > mf.SORT_MAX_ROWS:
+            # past 64 rows the aux16 sort scatters an expert's pairs in the order its atomics land
+            del outs["sort"]
+        if any_gc:
+            # one bank for every launch, as in a step (a row's Gram cache holds one bank's entries)
+            cur["bank"].copy_(cur["bank"][:1].expand_as(cur["bank"]).clone())
+        ok &= arms(args, m, rank, dev, lay, cfg, nf, build, pl, one, nl, outs)
     torch.cuda.synchronize()
     dist.barrier()
     peers.close()
     dist.barrier()
+    return ok
 
 
 def main():
@@ -656,11 +888,24 @@ def main():
     p.add_argument("--nvb-m", type=int, default=0)
     p.add_argument("--write-a", action="store_true")
     p.add_argument("--launches", type=int, default=8)
+    p.add_argument(
+        "--dump",
+        default="",
+        help="save the last replay's outputs to <dump>_m<rows>_r<rank>.pt",
+    )
+    p.add_argument(
+        "--wsets", type=int, default=1, help="weight copies the launches rotate"
+    )
     p.add_argument("--step", type=int, default=4)
     p.add_argument("--reps-check", type=int, default=6)
     p.add_argument("--plan", action="store_true")
     p.add_argument(
-        "--capture", action="store_true", help="DSpark capture of the previous layer"
+        "--capture",
+        nargs="?",
+        const="attn_res",
+        default=False,
+        choices=("attn_res", "prefix"),
+        help="DSpark capture of the previous layer (attn_res or prefix)",
     )
     p.add_argument(
         "--no-t1", action="store_true", help="no MoE tail (a run's first layer)"
@@ -707,6 +952,32 @@ def main():
         action="store_true",
         help="up projection rows as is, the latent scaled by the norm weight",
     )
+    p.add_argument(
+        "--opt",
+        type=int,
+        default=0,
+        help="kimi_k31.opt bits (its tile-config bits pick the tiles of every arm)",
+    )
+    p.add_argument(
+        "--arms", default="", help="opt words timed against each other, e.g. 0,3"
+    )
+    p.add_argument("--passes", type=int, default=6, help="timings an arm (--arms)")
+    p.add_argument(
+        "--gc",
+        default="",
+        help="OPT_GRAM_CACHE arms: bank snapshots cached before the timed launch's seams, a,m (default: all)",
+    )
+    p.add_argument(
+        "--det",
+        action="store_true",
+        help="inputs that make the launch's outputs the same bits every run (--arms then fails on any "
+        "byte an arm's outputs differ in)",
+    )
+    p.add_argument(
+        "--ties",
+        action="store_true",
+        help="every router key equal (zero front input and bias): the top-k's tie order decides every pick",
+    )
     args = p.parse_args()
     if os.environ.get("SGLANG_AMD_MONO_ROCM_LLVM"):
         from sgl_amd_mono.common import rocm_codegen
@@ -717,9 +988,11 @@ def main():
     dist.init_process_group("nccl")
     cpu = dist.new_group(backend="gloo")
     dev = torch.device("cuda", rank)
+    all_ok = True
     for m in (int(v) for v in args.rows.split(",")):
-        run(args, m, rank, dev, cpu)
+        all_ok &= bool(run(args, m, rank, dev, cpu))
     dist.destroy_process_group()
+    raise SystemExit(0 if all_ok else 1)
 
 
 if __name__ == "__main__":

@@ -64,17 +64,28 @@ logger = logging.getLogger(__name__)
 
 # kernel widths; a step of fewer rows runs at the next width, the rest pad rows (a
 # one-row launch never completes on gfx950)
-WIDTHS = (2, 4, 8)
+WIDTHS = (2, 4, 8, 12, 16)
 ROWS = tuple(range(1, max(WIDTHS) + 1))
 TP_SIZES = (2, 4, 8)
 # the launch widths at a TP size, if not WIDTHS: at TP2 (32 heads, 1024 expert rows a
 # rank) an 8-row MoE's mids and down products outgrow the LDS, and the indexer launch
-# below 4 rows faults, so its steps of 1 to 4 rows run at width 4
-TP_WIDTHS = {2: (4,)}
+# below 4 rows faults, so its steps of 1 to 4 rows run at width 4; at TP4 (16 heads a
+# rank) a 16-row launch outgrows the LDS, so a step past 12 rows runs SGLang's path
+TP_WIDTHS = {2: (4,), 4: (2, 4, 8, 12)}
+# the rows MXFP4 experts on MXFP8 rows (GLM-5.2, the FP4 MFMA) launch up to at a TP
+# size: past them the launches do not beat SGLang's path (100K keys, 4 rows a
+# request, ms a token: TP8 12 rows 3.17 against 3.97, 16 rows 4.11 against 4.13;
+# TP4 12 rows 4.47 against 4.81). A TP size that is not here launches them at every
+# width it has
+NATIVE_FP4_ROWS = {4: 12, 8: 12}
 
 
-def tp_widths(tp: int) -> tuple:
-    return TP_WIDTHS.get(tp, WIDTHS)
+def tp_widths(tp: int, native_fp4: bool = False) -> tuple:
+    widths = TP_WIDTHS.get(tp, WIDTHS)
+    if not native_fp4:
+        return widths
+    cap = NATIVE_FP4_ROWS.get(tp, max(widths))
+    return tuple(w for w in widths if w <= cap)
 
 
 # SGLang's DSA cache on ROCm: 64-token pages
@@ -91,6 +102,9 @@ SGLANG_READS = {
     "srt/arg_groups/fields/*.py": (
         "page_size",
         "enable_hisparse",
+        "enable_lmcache",
+        "enable_flexkv",
+        "disaggregation_decode_enable_offload_kvcache",
         "expert_distribution_recorder_mode",
         "kv_cache_dtype",
         "speculative_algorithm",
@@ -310,6 +324,10 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         or cfg.speculative_num_draft_tokens != cfg.speculative_num_steps + 1
     ):
         reasons.append("MTP verifies one draft chain: topk 1, draft tokens = steps + 1")
+    # HiCache keeps SGLang's device DSA pool and loads a layer before its getters
+    # return; the other offloads are untested
+    if cfg.enable_lmcache or cfg.enable_flexkv or cfg.disaggregation_decode_enable_offload_kvcache:  # fmt: skip
+        reasons.append("KV offload other than HiCache")
     why = _quant_reason(getattr(hf_config, "quantization_config", None) or {})
     if why is not None:
         reasons.append(why)
@@ -546,6 +564,7 @@ class _Built:
         )
 
         pool = get_token_to_kv_pool()
+        # every launch: the getter waits for HiCache's H2D load of the layer
         kv = pool.get_key_buffer(L.i)
         # a layer that reuses the previous top-k keeps no index cache
         idx = pool.get_index_k_with_scale_buffer(L.i) if L.w.index is not None else None
@@ -650,6 +669,9 @@ def _build(model, hf_config, ctx) -> _Built:
     # bf16 (copied as block FP8) next to MXFP4 experts. A dense MLP that is itself
     # MXFP4 is the MXFP4 checkpoint's, whose rows run MXFP4 too.
     dense_mxfp4 = any(L.w.mxfp4 for L in layers.values() if L.w.dense)
+    native_fp4 = not dense_mxfp4 and any(
+        L.w.mxfp4 for L in layers.values() if not L.w.dense
+    )
     dense = {L.w.dense for L in layers.values() if L.w.dense}
     if len(dense) > 1 or not layers[0].w.dense or layers[0].w.index is None:
         raise ValueError(
@@ -683,7 +705,7 @@ def _build(model, hf_config, ctx) -> _Built:
     # the keys an indexer row scores at most: the served context's, in whole tasks
     tasks = -(-context_len // INDEX_KEYS_PER_TASK)
     max_seq = tasks * INDEX_KEYS_PER_TASK
-    allowed = tp_widths(p.tp_size)
+    allowed = tp_widths(p.tp_size, native_fp4)
     cap = max(allowed)
     widths = sorted({_width(r, allowed) for r in ctx.widths if r <= cap})
     if not widths:
@@ -726,7 +748,7 @@ def _build(model, hf_config, ctx) -> _Built:
                 # MXFP4 experts on MXFP8 rows (ATOM's layout, the FP4 MFMA): at 6
                 # rows and 64K keys 69 us a shared layer, the bf16 rows' dequant
                 # path 106 us. The MXFP4 checkpoint's own MLPs run MXFP4 rows.
-                native_fp4=layers[ids[0]].w.mxfp4 and not dense_mxfp4,
+                native_fp4=native_fp4 and layers[ids[0]].w.mxfp4,
             )
             rt = runtime(key)
             runtimes[w, kind] = rt
@@ -785,7 +807,7 @@ SPEC = MonoSpec(
     devices={
         "gfx950": DeviceLimits(widths=ROWS, tp_sizes=TP_SIZES, resident_blocks=BLOCKS)
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     requires=Requirements(
         dtypes=frozenset({"bfloat16"}),
         attention_backends=frozenset({"dsa"}),

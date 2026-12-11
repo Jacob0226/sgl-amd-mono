@@ -1,10 +1,14 @@
 # GLM-5.3 monokernels on gfx950
 
-`sgl_amd_mono/glm53/` runs GLM-5.3's decode and MTP verify steps of up to 8 rows on MI355X (gfx950), at TP 4 or 8
-(and of up to 4 rows at TP 2, see [Widths by TP size](#widths-by-tp-size)), through SGLang's monokernel interface
-(RFC sgl-project/sglang#43949). Each of the 78 decoder layers is one launch, and the final norm, LM head and logits
-all-gather are one more (the tail). The NextN draft's steps run on the same launches. SGLang's forward runs prefill,
-extend and the steps wider than the TP size's widths.
+`sgl_amd_mono/glm53/` runs GLM-5.3's decode and MTP verify steps of up to 16 rows (12 at TP 4) on MI355X (gfx950),
+at TP 4 or 8 (and of up to 4 rows at TP 2, see [Widths by TP size](#widths-by-tp-size)), through SGLang's monokernel
+interface (RFC sgl-project/sglang#43949). Each of the 78 decoder layers is one launch, and the final norm, LM head
+and logits all-gather are one more (the tail). The NextN draft's steps run on the same launches. SGLang's forward
+runs prefill, extend and the steps wider than the TP size's widths.
+
+With HiCache (`--enable-hierarchical-cache`) the launches read and write SGLang's device DSA pool as without it, and
+each launch takes its layer's caches from the pool's getters, which wait for HiCache's load of that layer. The other
+KV offloads (LMCache, FlexKV, the decode side's offload) keep SGLang's forward.
 
 ## Files
 
@@ -49,15 +53,24 @@ and `NUMERICS` carries the wider `draft.eh.rel`.
 ## Widths by TP size
 
 A step of S rows runs at the smallest built width of at least S rows (`spec.TP_WIDTHS`, `tp_widths`); a step wider
-than the largest runs SGLang's forward. SGLang routes steps of 1 to 8 rows at every TP size (the spec's
+than the largest runs SGLang's forward. SGLang routes steps of 1 to 16 rows at every TP size (the spec's
 `DeviceLimits` widths are not per TP size), so its startup lines list all of them; the build logs the widths it built
 and the routed steps that fall back.
 
 | TP | heads a rank | widths | decode, no MTP | MTP (3 steps, 4 draft tokens) |
 | --- | --- | --- | --- | --- |
-| 8 | 8 | 2, 4, 8 | concurrency 1 to 8 | 1 or 2 requests (4 or 8 verify rows) |
-| 4 | 16 | 2, 4, 8 | concurrency 1 to 8 | 1 or 2 requests |
+| 8 | 8 | 2, 4, 8, 12, 16 | concurrency 1 to 16 | 1 to 4 requests (4 to 16 verify rows) |
+| 4 | 16 | 2, 4, 8, 12 | concurrency 1 to 12 | 1 to 3 requests (4 to 12 verify rows) |
 | 2 | 32 | 4 | concurrency 1 to 4 | 1 request (4 verify rows) |
+
+At TP 4 a rank has 16 attention heads, and a 16-row launch's LDS arena outgrows the 160 KiB a workgroup has, so
+`spec.TP_WIDTHS` caps TP 4 at 12 rows. Up to 8 rows a launch's arena stays within 128 KiB. GLM-5.2's MXFP4 experts on
+MXFP8 rows (the FP4 MFMA, `native_fp4`) launch up to 12 rows at either TP size (`spec.NATIVE_FP4_ROWS`): a wider step
+(100K keys) is no faster than SGLang's path.
+
+The NextN draft runs its extends of whole requests on the launches as the target runs its verify steps: an extend of
+rows that are not a width runs at the next one, with pad rows, and one past the TP size's cap runs SGLang's forward.
+It runs its decode steps of up to 4 rows on the launches; a draft decode step of 5 or more rows runs SGLang's forward.
 
 TP 2 serves only the MXFP4 checkpoint (`amd/GLM-5.3-Quark-MXFP4-AttnFP8`), the only one that fits on two GPUs, and
 builds width 4 only:

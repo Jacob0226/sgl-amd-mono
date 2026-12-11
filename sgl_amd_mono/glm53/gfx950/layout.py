@@ -37,6 +37,16 @@ HEAD_TILE = 16
 # the NextN entry's pointer-table entries: this rank's eh_proj rows, the enorm and
 # hnorm weights, and (from the tokens) this rank's embedding rows
 EH_ARGS = (8, 9, 10, 11)
+# rows the input projection, the tail and the NextN entry stage in LDS at a time (a
+# sweep); a wider launch runs two sweeps
+SAMPLE_ROWS = 8
+# launches of up to this many rows keep the arena they had before the 12- and 16-row
+# widths (their new rows in the q or reduction region, no expert-slot region, a 3-bit
+# row index, COMPACT_LDS_WORDS), so a change for the wider launches cannot grow theirs
+COMPACT_ROWS = 8
+# gfx950's LDS a workgroup, in words
+LDS_WORDS = 160 * 1024 // 4
+COMPACT_LDS_WORDS = 128 * 1024 // 4
 
 
 def eh_parts(eh_tiles: int) -> int:
@@ -64,14 +74,11 @@ INDEX_SEL_SLICES = 64
 INDEX_SEL_ITEMS = 8
 
 
-def paged_select_lds(index_max_seq: int, block_size: int, threads: int) -> tuple:
+def paged_select_lds(slice_keys: int, block_size: int) -> tuple:
     """The paged top-k selection's X-region words (a CTA selects one row's slice):
-    the slice's radix keys (whole chunks of threads x INDEX_SEL_ITEMS), its block
-    ids, its bins and the digit found, the row's bins, then its keys above the
-    threshold's prefix. Returns (SLICE_KEYS, SBINS, STOT, SALIST); the selection
-    needs SALIST + topk words."""
-    chunk = threads * INDEX_SEL_ITEMS
-    slice_keys = -(-(-(-index_max_seq // INDEX_SEL_SLICES)) // chunk) * chunk
+    the slice's ``slice_keys`` radix keys, its block ids, its bins and the digit
+    found, the row's bins, then its keys above the threshold's prefix. Returns
+    (SLICE_KEYS, SBINS, STOT, SALIST); the selection needs SALIST + topk words."""
     sbins = slice_keys + slice_keys // block_size + 2
     stot = sbins + 72
     return slice_keys, sbins, stot, stot + 64
@@ -79,19 +86,47 @@ def paged_select_lds(index_max_seq: int, block_size: int, threads: int) -> tuple
 
 INDEX_CAND_STAGE_CAP = 16384
 # radix digits of the sliced top-k; a row has a slice per this many keys (rounded up),
-# at most INDEX_SEL_SLICES
+# up to the slices that let every row of the launch select in one round of the grid,
+# and past that the fewest slices that hold their keys, at most INDEX_SEL_SLICES
 INDEX_SEL_DIGITS = 6
 INDEX_SEL_SLICE_KEYS = 1024
 
 
-def select_slices(bound, minimum=min, maximum=max):
-    """(slices, keys a slice) of a row of ``bound`` keys: runs of the row's keys in
-    position order, none empty (one for an empty row). The kernel calls it on traced
-    Int32 with ``fx.min`` and ``fx.max``, the CPU test on ints."""
+def round_slices(rows: int) -> int:
+    """The most slices a row of a ``rows``-row launch takes while every row's slices
+    fit in one round of the grid."""
+    return min(INDEX_SEL_SLICES, BLOCKS // rows)
+
+
+def slice_keys(
+    index_max_seq: int, rows: int, block_size: int, threads: int, room: int, topk: int
+) -> int:
+    """The radix keys a selecting CTA of a ``rows``-row launch holds, in whole chunks
+    of threads x INDEX_SEL_ITEMS: enough for every row of up to ``index_max_seq``
+    keys to select in one round of the grid, as far as the selection (with its
+    ``topk`` list) fits ``room`` X-region words and its counts 16 bits; at least a
+    row's keys over INDEX_SEL_SLICES slices, for which the X region grows."""
+    chunk = threads * INDEX_SEL_ITEMS
+    least = -(-index_max_seq // INDEX_SEL_SLICES // chunk) * chunk
+    keys = max(-(-index_max_seq // round_slices(rows) // chunk) * chunk, least)
+    while keys > least and (
+        keys >= 1 << 16 or paged_select_lds(keys, block_size)[3] + topk > room
+    ):
+        keys -= chunk
+    assert keys < 1 << 16, "a slice's counts are 16 bits"
+    return keys
+
+
+def select_slices(bound, rows, keys, minimum=min, maximum=max):
+    """(slices, keys a slice) of a row of ``bound`` keys in a ``rows``-row launch whose
+    slices hold ``keys`` keys (``slice_keys``): runs of the row's keys in position
+    order, none empty (one for an empty row). The kernel calls it on traced Int32 with
+    ``fx.min`` and ``fx.max``, the CPU test on ints."""
     n = minimum(
-        (bound + INDEX_SEL_SLICE_KEYS - 1) // INDEX_SEL_SLICE_KEYS, INDEX_SEL_SLICES
+        (bound + INDEX_SEL_SLICE_KEYS - 1) // INDEX_SEL_SLICE_KEYS, round_slices(rows)
     )
-    n = maximum(n, 1)
+    n = maximum(n, (bound + keys - 1) // keys)
+    n = maximum(minimum(n, INDEX_SEL_SLICES), 1)
     return n, (bound + n - 1) // n
 
 
@@ -165,6 +200,14 @@ def down_x_words(
     return (
         samples * MOE_SLOTS * inter // (4 if native_fp4_mfma or not expert_mxfp4 else 2)
     )
+
+
+def peer_two_shot(samples: int, tp: int) -> bool:
+    """Whether a launch's TP reduces go through each tile's owner rank (tile % tp),
+    whose region alone holds the tile's partials: one-shot's tp - 1 full pushes
+    saturate XGMI only on long rows."""
+
+    return tp > 1 and samples > (4 if tp > 4 else 8)
 
 
 def dcp_summary_index(source, sample, tile, item, samples, n_uv):
@@ -264,11 +307,15 @@ def layout(
         ("prob", samples * MOE_SLOTS * pair_bytes),
         ("mid", samples * MOE_SLOTS * inter * pair_bytes),
         # mid's FP8 blocks (four values a pair) and their scales; MXFP4: eight
-        # values a pair, an E8M0 code a 32
+        # values a pair, an E8M0 code a 32; MXFP8: an E8M0 a 32
         ("midq", samples * MOE_SLOTS * inter // 4 * pair_bytes),
         (
             "midqs",
-            samples * MOE_SLOTS * inter // (32 if act_fp4 else 128) * pair_bytes,
+            samples
+            * MOE_SLOTS
+            * inter
+            // (32 if act_fp4 or native_fp4_mfma else 128)
+            * pair_bytes,
         ),
         ("ugp", BLOCKS * samples * 2 * UG_TILE * pair_bytes),
         ("xqd", samples * HIDDEN * 4),

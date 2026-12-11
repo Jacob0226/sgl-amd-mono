@@ -42,6 +42,7 @@ from aiter.ops.flydsl.kernels import buffer_ops as bo
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.expr.typing import Int32, Int64, T, as_ir_value
 
+from sgl_amd_mono.common.guard import clock
 from sgl_amd_mono.common.mx import (
     FP4,
     UNIT_SCALE,
@@ -51,6 +52,7 @@ from sgl_amd_mono.common.mx import (
 )
 from sgl_amd_mono.common.ops import (
     CM_DEV,
+    CM_NT,
     _xpartner,
     ballot,
     bf2_f32,
@@ -104,6 +106,7 @@ from sgl_amd_mono.common.sync import (
 from sgl_amd_mono.kimi_k3.gfx950.stages import gemv as gemv
 from sgl_amd_mono.kimi_k3.gfx950.stages.dims import BETA, LBETA
 from sgl_amd_mono.kimi_k3.gfx950.stamps import (
+    mark,
     stamp,
     stamp_begin,
     stamp_flush,
@@ -171,8 +174,46 @@ W13_STEPS = W13_K // 128  # 28
 W2_STEPS = RI // 128  # 3
 DOWN_TASKS = LAT // ROWS  # 224
 DOWN_BATCH = 5  # a wave's experts whose w2 is in flight together
+DOWN_WIN = 3  # ... under ``down_win`` (``stage_down_win``)
 MAX_U = 8 * TOPK
 TL_POINTS = 8  # start, early, sdown, ug, down, lnorm, up, reduce
+# the layer launch's timeline build (``mark``): a CTA's gate/up task of round
+# r (its r-th) past its MFMAs' row sums and at its end; its down batch b's
+# MFMAs (wave 0's); the down task's MFMAs
+TL_ROUNDS = 8
+TL_UG_MFMA, TL_UG_END, TL_DOWN_BATCH, TL_DOWN_MFMA = 56, 64, 72, 76
+# its probe build (``tl_fine``) also stamps, in the expert phases: wave 0 past
+# each of a gate/up task's 14 MFMAs (each takes one more of the task's tiles; a
+# CTA's rounds 0, 1 and its last later one), every wave past the task's last
+# MFMA (the same rounds), and every wave of a down CTA with INTER in LDS, at
+# its first batch's products (the next batch issued), past them, and at and
+# past its last batch's
+TL_UG_STEP = 80
+TL_UG_WAVE = TL_UG_STEP + 3 * (W13_STEPS // 2)
+TL_DN_WAVE = TL_UG_WAVE + 3 * WAVES
+TL_FINE_END = TL_DN_WAVE + 5 * WAVES
+
+
+@flyc.jit
+def _wave_stamp(tls, lane, wave, k):
+    # the barriers: the point stays where it is written
+    rocdl.sched_barrier(0)
+    if lane == 0:
+        fx.ptr_store(clock(), tls + (k + wave))
+    rocdl.sched_barrier(0)
+
+
+def wave_mark(c, k):
+    """K2's probe build: this wave's clock at point ``k`` + its index."""
+    if c.get("tl_fine", False):
+        _wave_stamp(c["tls"], c["lane"], c["wave"], k)
+
+
+# ``ug_scv``: the first of the 512 scale dwords the second K half's two loads
+# take, of its row-group pair's 14 x 64: they end at the pair's last dword
+UG_SCV0 = (W13_STEPS // 2) * 64 - 512  # 384
+assert UG_SCV0 <= (W13_STEPS // 4) * 64  # ... and start at or before its first
+LMSQ_OFF = 1024  # ``lmsq_w1``: red words of a lnorm CTA's sums of squares
 
 _STREAM = fx.Stream(None)
 
@@ -393,53 +434,65 @@ def early_out_lq(c, i, q, accs):
     """latq_push latent task (i, q): its two 16-row tiles' fp32 partials; part 0
     adds the parts in part order, rounds each row to bf16 (what LAT would hold),
     and quantizes the group's 32 columns -- one MXFP4 block -- as load_latq
-    does, then pushes the block's 4 words and its code to every rank's LATQ."""
+    does (four lanes a token, a word each), then pushes the block's 4 words and
+    its code to every rank's LATQ."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     region = c["lpart"]
+    live = tid < ROWS * s
+    r = tid % ROWS
+    t = fx.min(tid // ROWS, s - 1)
+    at = lambda qq, h: ((i * LQ_PARTS + qq) * s + t) * 2 * ROWS + h * ROWS + r  # noqa: E731
+    vs = []
     for h in range_constexpr(2):
         fx.ptr_store(accs[h], red + (wave * 64 + lane) * 4)
         gpu.barrier()
-        if tid < ROWS * s:
-            r = tid % ROWS
-            t = tid // ROWS
-            v = row_sum(red, r, t)
-            at = lambda qq: ((i * LQ_PARTS + qq) * s + t) * 2 * ROWS + h * ROWS + r  # noqa: E731
-            if q > 0:
-                c["put"](region, at(q), v)
-            if q == 0:
-                got = c["poll"]([(region, at(qq), 1) for qq in range(1, LQ_PARTS)])
-                for qq in range_constexpr(LQ_PARTS - 1):
-                    v = v + f32_of(got[qq][0])
-                fx.ptr_store(bf16_round(v), c["av"] + (t * 2 * ROWS + h * ROWS + r))
+        vs.append(row_sum(red, r, t))
+        if live & (q > 0):
+            c["put"](region, at(q, h), vs[h])
         gpu.barrier()
-    if (q == 0) & (tid < s):
-        t = tid
+    # part 0: both halves' partials are out before it waits, so one wait for
+    # the six words of the other parts
+    if live & (q == 0):
+        nq = LQ_PARTS - 1
+        got = c["poll"](
+            [(region, at(qq, h), 1) for h in range(2) for qq in range(1, LQ_PARTS)]
+        )
+        for h in range_constexpr(2):
+            v = vs[h]
+            for qq in range_constexpr(nq):
+                v = v + f32_of(got[h * nq + qq][0])
+            fx.ptr_store(bf16_round(v), c["av"] + (t * 2 * ROWS + h * ROWS + r))
+    gpu.barrier()
+    if (q == 0) & (tid < 4 * s):
+        # four lanes a token, 8 of the block's 32 columns each, so no lane
+        # reads the whole block from LDS: a lane's amax, then the block's
+        tq = tid // 4
+        col = tid % 4
         ws = [
             bf16_pair(
-                fx.ptr_load(c["av"] + (t * 2 * ROWS + 2 * j)),
-                fx.ptr_load(c["av"] + (t * 2 * ROWS + 2 * j + 1)),
+                fx.ptr_load(c["av"] + (tq * 2 * ROWS + col * 8 + 2 * j)),
+                fx.ptr_load(c["av"] + (tq * 2 * ROWS + col * 8 + 2 * j + 1)),
             ).bitcast(fx.Int32)
-            for j in range(16)
+            for j in range(4)
         ]
         am = fx.Int32(0)
         for w in ws:
             am = fx.max(am, w & 0x7FFF)
             am = fx.max(am, (w >> 16) & 0x7FFF)
+        am = butterfly(am, (1, 2), fx.max)
         amax = (am << 16).bitcast(fx.Float32)
         code = e8m0_roundup(amax)
         scale = (code << 23).bitcast(fx.Float32)
-        pks = []
-        for q4 in range_constexpr(4):
-            pk = fx.Int32(0)
-            for j in range_constexpr(4):
-                pk = pk_fp4_bf16(pk, ws[4 * q4 + j], scale, j)
-            pks.append(pk)
+        pk = fx.Int32(0)
+        for j in range_constexpr(4):
+            pk = pk_fp4_bf16(pk, ws[j], scale, j)
         blk = c["rank"] * LQ_GROUPS + i
         for p in range_constexpr(TP):
-            # two pairs a store: a buffer store moves at most 128 bits
-            c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + blk * 4, pks[:2])
-            c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + blk * 4 + 2, pks[2:])
-            c["put_words"](c["peer"]["latq"][p], t * LQ_WORDS + LAT // 8 + blk, [code])
+            c["put_words"](c["peer"]["latq"][p], tq * LQ_WORDS + blk * 4 + col, [pk])
+            if col == 0:
+                c["put_words"](
+                    c["peer"]["latq"][p], tq * LQ_WORDS + LAT // 8 + blk, [code]
+                )
     gpu.barrier()
 
 
@@ -672,7 +725,7 @@ CAND0 = E  # route 2: the candidates' u64s after the experts' sigmoids in ``lds`
 
 
 @flyc.jit
-def _route_rank(lane, keys, sigs, lds):
+def _route_rank(lane, keys, sigs, lds, c=None):
     """The top-16 with no serial pick rounds: the same picks, order and
     sigmoids as the radix select, bit for bit. T is the least of
     the 16-lane rows' 4th largest lane maxima (a bitonic sort a row, DPP
@@ -703,6 +756,8 @@ def _route_rank(lane, keys, sigs, lds):
     for r in range_constexpr(4):
         v = fx.Uint32(read_lane_i32(fx.Int32(mx), 16 * r + 3))
         th = v if th is None else fx.min(th, v)
+    if const_expr(c is not None):
+        mark(c, 35)  # route: the threshold
     # the candidates, slot by slot: a slot's lanes in lane order after the
     # earlier slots' (a ballot a slot; the running base is wave-uniform)
     base = fx.Int32(0)
@@ -720,6 +775,8 @@ def _route_rank(lane, keys, sigs, lds):
             )
         base = base + popcount(bal)
     total = base
+    if const_expr(c is not None):
+        mark(c, 41)  # route: the candidates placed
     j = fx.min(lane, fx.Int32(63))
     mine = (
         fx.Uint64(fx.Uint32(fx.ptr_load(lds + (CAND0 + 2 * j + 1)).bitcast(fx.Int32)))
@@ -741,6 +798,8 @@ def _route_rank(lane, keys, sigs, lds):
             )
             rank = rank + (o > mine).select(fx.Int32(1), fx.Int32(0))
         i = i + 8
+    if const_expr(c is not None):
+        mark(c, 42)  # route: the candidates ranked
     ex = fx.Int32(1023) - fx.Int32(fx.Uint32(mine & fx.Uint64(0x3FF)))
     if (lane < lim) & (rank < TOPK):
         fx.ptr_store(ex.bitcast(fx.Float32), lds + (CAND0 + rank))
@@ -773,8 +832,11 @@ def stage_route(c, t):
     route_v = c.get("route_v", 0)
     rlog_parts = c.get("rlog_parts", False)
     batch = c.get("batch", False)
+    # issued before the wait on the logits, so the fetch overlaps it
+    bias = [bo_ld_f32(a["bias"], lane + 64 * i) for i in range(E // 64)]
     if const_expr(rlog_parts):
         route_parts(c, t)
+        mark(c, 33)  # route: every part in LDS
     if wave == 0:
         s = c["S"]
         per = E // 64
@@ -806,16 +868,15 @@ def stage_route(c, t):
         stamp(c["tl_on"], c["tls"], c["tid"], 14)
         keys, sigs = [], []
         for i in range_constexpr(per):
-            e = lane + 64 * i
             lg = lgs[i]
             sg = hw_rcp(fx.Float32(1.0) + hw_exp2(lg * fx.Float32(-LOG2E)))
-            sc = sg + bo_ld_f32(a["bias"], e)
+            sc = sg + bias[i]
             # a NaN logit (a warmup's garbage row) ranks last
             keys.append(_okey((sc == sc).select(sc, fx.Float32(-3.0e38))))
             sigs.append((sg == sg).select(sg, fx.Float32(0.0)))
         stamp(c["tl_on"], c["tls"], c["tid"], 17)  # keys (sigmoid + bias)
         if const_expr(route_v == 2):
-            ev, sv = _route_rank(lane, keys, sigs, red)
+            ev, sv = _route_rank(lane, keys, sigs, red, c)
             stamp(c["tl_on"], c["tls"], c["tid"], 19)  # selected and ranked
             total = fx.Float32(0.0)
             for j in range_constexpr(TOPK):
@@ -925,6 +986,7 @@ def load_route2(c):
         v = c["poll"]([(c["route"], tid, 1)])[0][0]
         fx.ptr_store(v, rt["route"] + tid)
     gpu.barrier()
+    mark(c, 34)  # route table: ROUTE in
     pick = tid < s * TOPK
     t = tid // TOPK
     k = tid % TOPK
@@ -1091,9 +1153,23 @@ def ug_row_group(c, g, wave):
     return 2 * j + up if c["guint"] else up * (RI // ROWS) + j
 
 
-def ug_loads(c, task):
+def _live_bytes(live):
+    """A buffer range for ``live`` loads: unbounded, or zero bytes, where every
+    load returns zero without touching memory."""
+    return live.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+
+
+def _scale_cm(c):
+    """The routed experts' weight-scale loads' cache modifier: non-temporal
+    under ``sc_nt``, as their tiles' always are."""
+    return CM_NT if c.get("sc_nt", False) else 0
+
+
+def ug_loads(c, task, live=None):
     """Task ``task``'s w13 operands for this wave (its row group, its K half)
-    and their scale words: issued a task ahead (``stage_ug`` takes them)."""
+    and their scale words: issued a task ahead (``stage_ug`` takes them).
+    ``live`` false (a prefetch past the CTA's last task, its ``task`` clamped):
+    zero-range loads, no memory traffic."""
     lane, wave = c["lane"], c["wave"]
     a, rt = c["args"], c["rt"]
     slot = task // UG_GROUPS
@@ -1101,15 +1177,44 @@ def ug_loads(c, task):
     e = uniform(fx.ptr_load(rt["expert"] + slot))
     half = wave // 4
     rg = ug_row_group(c, g, wave)
-    r_w = rsrc(a["w13"])
+    nbytes = None if live is None else _live_bytes(live)
+    r_w = rsrc(a["w13"], nbytes)
     base = e * (2 * RI * W13_K // 8)
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = [fp4_tile_load(r_w, base, rg, W13_K, st, lane * 4) for st in steps]
-    r_s = rsrc(a["w13s"])
+    r_s = rsrc(a["w13s"], nbytes)
+    if c["xp"] in (3, 5):
+        # timing only: no scale loads (unit scales; the results are wrong)
+        return av + [fx.Int32(UNIT_SCALE * 0x01010101) for _ in steps[::2]]
+    if c.get("ug_scv", False):
+        # two 4-dword loads a lane cover the K half's 7 x 64 scale dwords: the
+        # 512 dwords from the row-group pair's dword 0 (the first half) or
+        # UG_SCV0 (the second: through the pair's last dword). ``stage_ug``
+        # hands each lane its own through the wave's LDS words
+        s0 = e * (2 * RI * (W13_K // 32) // 4) + (rg // 2) * (W13_STEPS // 2) * 64
+        s0 = s0 + half * UG_SCV0
+        sv = [
+            fx.Vector(
+                bo.buffer_load(
+                    r_s,
+                    s0 + q * 256 + lane * 4,
+                    vec_width=4,
+                    dtype=T.i32,
+                    cache_modifier=_scale_cm(c),
+                )
+            )
+            for q in range(1 if c["xp"] == 8 else 2)
+        ]
+        # xp 8, timing only: one of the two loads (the results are wrong)
+        return av + (sv * 2 if c["xp"] == 8 else sv)
     sw = [
         fx.Int32(
             bo.buffer_load(
-                r_s, w13_scale_word(e, rg, st, lane), vec_width=1, dtype=T.i32
+                r_s,
+                w13_scale_word(e, rg, st, lane),
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=_scale_cm(c),
             )
         )
         for st in steps[::2]
@@ -1125,6 +1230,9 @@ def stage_ug(c, task, ops):
     token."""
     s, tid, lane, wave, red = c["S"], c["tid"], c["lane"], c["wave"], c["red"]
     rt = c["rt"]
+    # read before the traced branches (a dict lookup inside one is carried state)
+    tl_k2 = c.get("tl_k2", False)
+    tl_fine = c.get("tl_fine", False)
     slot = task // UG_GROUPS
     g = task % UG_GROUPS
     half = wave // 4
@@ -1132,21 +1240,55 @@ def stage_ug(c, task, ops):
     steps = [half * (W13_STEPS // 2) + i for i in range(W13_STEPS // 2)]
     av = ops[: len(steps)]
     sw = ops[len(steps) :]
+    if const_expr(c.get("ug_scv", False) and c["xp"] not in (3, 5)):
+        # the wave's 512 scale dwords -> its own LDS words -> each lane's 7. No
+        # barrier: a wave runs its store before its load, as the packing below
+        for q in range_constexpr(2):
+            fx.ptr_store(sw[q], c["ugsc"] + (wave * 128 + q * 64 + lane) * 4)
+        sw = [
+            fx.ptr_load(
+                c["ugsc"]
+                + (
+                    wave * 512
+                    + (half * (W13_STEPS // 4) + i) * 64
+                    - half * UG_SCV0
+                    + lane
+                )
+            )
+            for i in range(W13_STEPS // 4)
+        ]
     t = fx.min(lane % 16, s - 1)
     kb = lane // 16
     acc = fx.Vector.filled(4, 0.0, fx.Float32)
-    for i in range_constexpr(len(steps) if c["xp"] != 2 else 0):
-        st = steps[i]
+
+    def lat_operand(st):
         bw = fx.Vector(
             fx.ptr_load(
                 c["latq"] + (t * (LAT // 8) + st * 16 + kb * 4),
                 result_type=fx.Vector.make_type(4, fx.Int32),
             )
         )
-        sb = fx.ptr_load(c["latsc"] + (t * (LAT // 32) + st * 4 + kb))
+        return bw, fx.ptr_load(c["latsc"] + (t * (LAT // 32) + st * 4 + kb))
+
+    n = len(steps) if c["xp"] != 2 else 0
+    if const_expr(n > 0):
+        bw, sb = lat_operand(steps[0])
+    for i in range_constexpr(n):
+        st = steps[i]
+        if const_expr(i + 1 < n):
+            # the next step's LDS operand read under this MFMA; the barrier
+            # keeps the scheduler from sinking it back behind the MFMA
+            bw_n, sb_n = lat_operand(steps[i + 1])
+            rocdl.sched_barrier(0)
         # the code's byte (st % 2) 2 + rg % 2 of the word; rg % 2 is the wave's
         sa = (sw[i // 2] >> ((st % 2) * 16 + (rg % 2) * 8)) & 0xFF
         acc = mfma_scaled(av[i], bw, acc, sa, sb, FP4, FP4, 0, 0)
+        if const_expr(tl_fine):
+            rocdl.sched_barrier(0)
+            mark(c, TL_UG_STEP + fx.min(task // BLOCKS, 2) * (W13_STEPS // 2) + i)
+            rocdl.sched_barrier(0)
+        if const_expr(i + 1 < n):
+            bw, sb = bw_n, sb_n
     if const_expr(c["xp"] == 2):
         # loads only: keep them live
         acc = fx.Vector.from_elements(
@@ -1157,8 +1299,12 @@ def stage_ug(c, task, ops):
             fx.Float32,
         )
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
+    if const_expr(tl_fine):
+        wave_mark(c, TL_UG_WAVE + fx.min(task // BLOCKS, 2) * WAVES)
     gpu.barrier()
-    if const_expr(c["xp"] != 0):
+    if const_expr(tl_k2):
+        mark(c, TL_UG_MFMA + fx.min(task // BLOCKS, TL_ROUNDS - 1))
+    if const_expr(c["xp"] not in (0, 3, 4, 5, 6, 8)):
         return
     # thread (token, column): g / u summed over the K halves, SiTUv2
     tt = tid // 32
@@ -1176,9 +1322,9 @@ def stage_ug(c, task, ops):
     v = situ_aiter(gv, uv)
     amax = butterfly(abs(v), (16, 8, 4, 2, 1), fx.max)
     code = e8m0_roundup(amax)
-    gpu.barrier()
+    # no barrier around av: a packing lane reads its own wave's 8 lanes' values
+    # (a token's 32 columns are one half-wave), stored by the instruction above
     fx.ptr_store(v, c["av"] + tid)
-    gpu.barrier()
     k = fx.ptr_load(rt["kof"] + (slot * 8 + tt))
     if live & (col < 4) & (k >= 0):
         scale = (code << 23).bitcast(fx.Float32)
@@ -1192,6 +1338,8 @@ def stage_ug(c, task, ops):
         if col == 0:
             c["put"](c["isc"], pick * UG_GROUPS + g, code)
     gpu.barrier()
+    if const_expr(tl_k2):
+        mark(c, TL_UG_END + fx.min(task // BLOCKS, TL_ROUNDS - 1))
 
 
 # ---------------------------------------------------------------- queues
@@ -1248,18 +1396,52 @@ def load_inter(c):
     for i in range_constexpr(perc):
         if tid + THREADS * i < nc:
             fx.ptr_store(gc[i][0], c["intsc"] + (tid + THREADS * i))
+    wave_mark(c, TL_DN_WAVE)
     gpu.barrier()
 
 
-def w2_scale(c, e, rgd, st, lane):
+def w2_scale(c, e, rgd, st, lane, nbytes=None):
     """The e8m0 code of w2 (row e 3584 + rgd 16 + lane % 16, K block 4 st +
     lane / 16) in ``e8m0_shuffle``'s layout (16 codes a row)."""
     row = e * LAT + rgd * ROWS + lane % 16
     idx = scale_index(row, st * 4 + lane // 16, 16)
     w = fx.Int32(
-        bo.buffer_load(rsrc(c["args"]["w2s"]), idx // 4, vec_width=1, dtype=T.i32)
+        bo.buffer_load(
+            rsrc(c["args"]["w2s"], nbytes),
+            idx // 4,
+            vec_width=1,
+            dtype=T.i32,
+            cache_modifier=_scale_cm(c),
+        )
     )
     return (w >> ((idx % 4) * 8)) & 0xFF
+
+
+def w2_scales(c, e, rgd, lane, nbytes=None):
+    """``w2_scale`` of the three K steps. Under ``down_sc`` from two loads, not
+    three: in ``scale_index``'s layout the step's low bit is bit 1 of the byte
+    index, so steps 0 and 1 are bytes of one dword (step 2's is 64 dwords on)."""
+    if not c.get("down_sc", False):
+        return [w2_scale(c, e, rgd, st, lane, nbytes) for st in range(W2_STEPS)]
+    row = e * LAT + rgd * ROWS + lane % 16
+    out, words = [], {}
+    for st in range(W2_STEPS):
+        idx = scale_index(row, st * 4 + lane // 16, 16)
+        if c["xp"] == 6 and st == 2:
+            # timing only: one scale load a slot (the results are wrong)
+            words[1] = words[0]
+        if st // 2 not in words:
+            words[st // 2] = fx.Int32(
+                bo.buffer_load(
+                    rsrc(c["args"]["w2s"], nbytes),
+                    idx // 4,
+                    vec_width=1,
+                    dtype=T.i32,
+                    cache_modifier=_scale_cm(c),
+                )
+            )
+        out.append((words[st // 2] >> ((idx % 4) * 8)) & 0xFF)
+    return out
 
 
 def poll_inter(c, pick, kb):
@@ -1278,23 +1460,194 @@ def poll_inter(c, pick, kb):
 
 def down_loads(c, rgd, nu, b0):
     """The w2 tiles and scale codes of a wave's batch from slot b0 (slots b0,
-    b0 + 8, ...; past |U| the last slot's): flat, ``stage_down`` unpacks."""
+    b0 + 8, ...): flat, ``stage_down`` unpacks. A slot past |U| (``stage_down``
+    drops its product) takes zero-range loads, no memory traffic."""
     lane = c["lane"]
-    r_w = rsrc(c["args"]["w2"])
     rt = c["rt"]
     slots = [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
     es = [uniform(fx.ptr_load(rt["expert"] + sl)) for sl in slots]
+    nbs = [_live_bytes((b0 + WAVES * j) < nu) for j in range(DOWN_BATCH)]
     av = [
-        fp4_tile_load(r_w, es[j] * (LAT * RI // 8), rgd, RI, st, lane * 4)
+        fp4_tile_load(
+            rsrc(c["args"]["w2"], nbs[j]),
+            es[j] * (LAT * RI // 8),
+            rgd,
+            RI,
+            st,
+            lane * 4,
+        )
         for j in range(DOWN_BATCH)
         for st in range(W2_STEPS)
     ]
-    sa = [
-        w2_scale(c, es[j], rgd, st, lane)
-        for j in range(DOWN_BATCH)
-        for st in range(W2_STEPS)
-    ]
+    if c["xp"] in (4, 5):
+        # timing only: no scale loads (unit scales; the results are wrong)
+        return av + [fx.Int32(UNIT_SCALE) for _ in range(DOWN_BATCH * W2_STEPS)]
+    # scale code j W2_STEPS + st, as the tiles
+    sa = [x for j in range(DOWN_BATCH) for x in w2_scales(c, es[j], rgd, lane, nbs[j])]
     return av + sa
+
+
+@flyc.jit
+def down_mfmas(c, ops, b0, nu):
+    """``stage_down``'s products of one batch (``down_tail``): slots b0, b0 + 8,
+    ... (operands ``ops``) against their picks' INTER -> bf16(w acc) a (token,
+    k) in LDS, as the loop there."""
+    nbs = DOWN_BATCH * W2_STEPS
+    for j in range_constexpr(DOWN_BATCH):
+        _down_slot(
+            c,
+            ops[j * W2_STEPS : (j + 1) * W2_STEPS],
+            ops[nbs + j * W2_STEPS : nbs + (j + 1) * W2_STEPS],
+            b0 + WAVES * j,
+            nu,
+        )
+
+
+@flyc.jit
+def _down_slot(c, tiles, codes, sl, nu):
+    """Slot ``sl``'s product (its w2 ``tiles`` and scale ``codes`` a K step)
+    against its picks' INTER -> bf16(w acc) a (token, k) in LDS; a slot past
+    |U| stores nothing."""
+    s, lane = c["S"], c["lane"]
+    rt = c["rt"]
+    t = fx.min(lane % 16, s - 1)
+    kb = lane // 16
+    slot = fx.min(sl, nu - 1)
+    live = sl < nu
+    k = fx.ptr_load(rt["kof"] + (slot * 8 + t))
+    picked = (k >= 0) & (lane % 16 < s)
+    pick = t * TOPK + fx.max(k, 0)
+    acc = fx.Vector.filled(4, 0.0, fx.Float32)
+    for st in range_constexpr(W2_STEPS):
+        bw = fx.Vector(
+            fx.ptr_load(
+                c["interq"] + (pick * 48 + st * 16 + kb * 4),
+                result_type=fx.Vector.make_type(4, fx.Int32),
+            )
+        )
+        scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
+        bw = fx.Vector.from_elements(
+            [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
+        )
+        sb = picked.select(scode, fx.Int32(UNIT_SCALE))
+        acc = mfma_scaled(tiles[st], bw, acc, codes[st], sb, FP4, FP4, 0, 0)
+    # lane: rows 4 (lane / 16) + i of token lane % 16
+    if live & picked:
+        wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(fx.Float32)
+        for i in range_constexpr(4):
+            row = 4 * (lane // 16) + i
+            fx.ptr_store(
+                bf16_round(acc[i] * wt),
+                c["contrib"] + ((t * TOPK + k) * ROWS + row),
+            )
+
+
+DOWN_SLOT_OPS = W2_STEPS + 2  # a slot's operands: its tiles, its two scale words
+DOWN_SLOTS = MAX_U // WAVES  # a wave's slots at most (16)
+
+
+def _down_slot_issue(c, rgd, nu, sl):
+    """Slot ``sl``'s w2 tiles and its two scale words (``w2_scales``'s under
+    ``down_sc``, not yet unpacked) for this wave: five loads."""
+    lane = c["lane"]
+    e = uniform(fx.ptr_load(c["rt"]["expert"] + fx.min(sl, nu - 1)))
+    row = e * LAT + rgd * ROWS + lane % 16
+    return [
+        fp4_tile_load(rsrc(c["args"]["w2"]), e * (LAT * RI // 8), rgd, RI, st, lane * 4)
+        for st in range(W2_STEPS)
+    ] + [
+        # xp 4 / 5 / 6, timing only: no scale load / one (the results are wrong)
+        fx.Int32(UNIT_SCALE * 0x01010101)
+        if c["xp"] in (4, 5) or (c["xp"] == 6 and st == 2)
+        else fx.Int32(
+            bo.buffer_load(
+                rsrc(c["args"]["w2s"]),
+                scale_index(row, st * 4 + lane // 16, 16) // 4,
+                vec_width=1,
+                dtype=T.i32,
+                cache_modifier=_scale_cm(c),
+            )
+        )
+        for st in (0, 2)
+    ]
+
+
+@flyc.jit
+def _down_slot_loads(c, rgd, nu, sl, prev):
+    """``_down_slot_issue`` of a slot of U, or ``prev``: nothing issued."""
+    out = prev
+    if uniform(sl) < nu:
+        out = _down_slot_issue(c, rgd, nu, sl)
+    return out
+
+
+def down_win_loads(c, rgd, nu):
+    """``down_win``: the operands of a wave's first DOWN_WIN slots (wave, wave +
+    8, ...), flat (``stage_down_win`` takes them); nothing issued past |U|."""
+    zero = [fx.Vector.filled(4, 0, fx.Int32) for _ in range(W2_STEPS)] + [
+        fx.Int32(0),
+        fx.Int32(0),
+    ]
+    out = []
+    for j in range(DOWN_WIN):
+        out += _down_slot_loads(c, rgd, nu, c["wave"] + WAVES * j, zero)
+    return out
+
+
+@flyc.jit
+def _down_chain(c, rgd, nu, ops, i, stop):
+    """A wave's slots i .. stop - 1 (its i-th is slot wave + 8 i; slot i's
+    operands are group i % DOWN_WIN of ``ops``): the product, then, on the main
+    chain (``stop`` DOWN_SLOTS), the slot DOWN_WIN on issued into the group the
+    product freed if U has that slot; if not, the slots still in flight and no
+    more loads. Every branch is on the wave's slot count and no two paths join
+    before the fold, so each path is a straight line whose products wait for
+    their own operands and for nothing issued after them."""
+    n = DOWN_SLOT_OPS
+    lane = c["lane"]
+    if const_expr(i < stop):
+        sl = c["wave"] + WAVES * i
+        if uniform(sl) < nu:
+            g = i % DOWN_WIN
+            o = ops[g * n : (g + 1) * n]
+            # a code's byte of its word, as ``w2_scale``'s: (step % 2) 2 + rgd % 2
+            codes = [
+                (
+                    o[W2_STEPS + st // 2]
+                    >> (
+                        (
+                            scale_index(rgd * ROWS + lane % 16, st * 4 + lane // 16, 16)
+                            % 4
+                        )
+                        * 8
+                    )
+                )
+                & 0xFF
+                for st in range(W2_STEPS)
+            ]
+            _down_slot(c, o[:W2_STEPS], codes, sl, nu)
+            if const_expr(stop == DOWN_SLOTS and i + DOWN_WIN < DOWN_SLOTS):
+                if uniform(sl + WAVES * DOWN_WIN) < nu:
+                    new = _down_slot_issue(c, rgd, nu, sl + WAVES * DOWN_WIN)
+                    _down_chain(
+                        c, rgd, nu, ops[: g * n] + new + ops[(g + 1) * n :], i + 1, stop
+                    )
+                else:
+                    _down_chain(c, rgd, nu, ops, i + 1, i + DOWN_WIN)
+            else:
+                _down_chain(c, rgd, nu, ops, i + 1, stop)
+
+
+@flyc.jit
+def stage_down_win(c, rgd, nu, ops0):
+    """``stage_down``'s products as a stream (``down_win``; ``ops0``:
+    ``down_win_loads``): a wave multiplies its oldest slot in flight and issues
+    the slot DOWN_WIN on into the registers that product freed, so it never
+    waits for a whole batch, multiplies no slot past |U| and issues nothing
+    past it. The same products of the same operands -> ``_down_fold``."""
+    _down_chain(c, rgd, nu, ops0, 0, DOWN_SLOTS)
+    wave_mark(c, TL_DN_WAVE + 4 * WAVES)
+    _down_fold(c, rgd)
 
 
 @flyc.jit
@@ -1305,63 +1658,100 @@ def stage_down(c, rgd, nu, ops0):
     bf16(w acc) a (token, k) in LDS -> folded in top-k order with a bf16
     rounding an add -> every rank's LATR."""
     # read before the traced branches (a dict lookup inside one is carried state)
-    sent_latr = c.get("sent_latr", False)
-    s, tid, lane, wave = c["S"], c["tid"], c["lane"], c["wave"]
+    tl_k2 = c.get("tl_k2", False)
+    tl_fine = c.get("tl_fine", False)
+    down_tail = c.get("down_tail", False)
+    s, lane, wave = c["S"], c["lane"], c["wave"]
     rt = c["rt"]
     t = fx.min(lane % 16, s - 1)
     kb = lane // 16
     nbs = DOWN_BATCH * W2_STEPS
     b0 = wave
     ops = ops0
-    while b0 < nu:
-        nb = b0 + WAVES * DOWN_BATCH
-        ops_n = down_loads(c, rgd, nu, fx.min(nb, nu - 1))
-        slots = [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
-        for j in range_constexpr(DOWN_BATCH):
-            live = (b0 + WAVES * j) < nu
-            k = fx.ptr_load(rt["kof"] + (slots[j] * 8 + t))
-            picked = (k >= 0) & (lane % 16 < s)
-            pick = t * TOPK + fx.max(k, 0)
-            acc = fx.Vector.filled(4, 0.0, fx.Float32)
-            # this slot's picks' INTER, polled here (not all of U first): a slot
-            # whose ug tasks are done is multiplied while later ones still run
-            for st in range_constexpr(W2_STEPS):
-                bw = fx.Vector(
-                    fx.ptr_load(
-                        c["interq"] + (pick * 48 + st * 16 + kb * 4),
-                        result_type=fx.Vector.make_type(4, fx.Int32),
+    if const_expr(down_tail):
+        # no batch issued past |U| (a zero-range load makes no memory request,
+        # but the wave still issues it, and the last batch's MFMAs and the fold
+        # came after a whole batch of them): batches while another follows,
+        # then the last one
+        while b0 + WAVES * DOWN_BATCH < nu:
+            ops_n = down_loads(c, rgd, nu, b0 + WAVES * DOWN_BATCH)
+            if const_expr(tl_fine):  # noqa: SIM102 (traced)
+                if b0 < WAVES:
+                    wave_mark(c, TL_DN_WAVE + WAVES)
+            down_mfmas(c, ops, b0, nu)
+            if const_expr(tl_k2):
+                mark(c, TL_DOWN_BATCH + fx.min(b0 // (WAVES * DOWN_BATCH), 3))
+            if const_expr(tl_fine):  # noqa: SIM102 (traced)
+                if b0 < WAVES:
+                    wave_mark(c, TL_DN_WAVE + 2 * WAVES)
+            b0 = b0 + WAVES * DOWN_BATCH
+            ops = ops_n
+        wave_mark(c, TL_DN_WAVE + 3 * WAVES)
+        if b0 < nu:
+            down_mfmas(c, ops, b0, nu)
+        wave_mark(c, TL_DN_WAVE + 4 * WAVES)
+    else:
+        while b0 < nu:
+            nb = b0 + WAVES * DOWN_BATCH
+            ops_n = down_loads(c, rgd, nu, nb)
+            slots = [fx.min(b0 + WAVES * j, nu - 1) for j in range(DOWN_BATCH)]
+            for j in range_constexpr(DOWN_BATCH):
+                live = (b0 + WAVES * j) < nu
+                k = fx.ptr_load(rt["kof"] + (slots[j] * 8 + t))
+                picked = (k >= 0) & (lane % 16 < s)
+                pick = t * TOPK + fx.max(k, 0)
+                acc = fx.Vector.filled(4, 0.0, fx.Float32)
+                # this slot's picks' INTER, polled here (not all of U first): a slot
+                # whose ug tasks are done is multiplied while later ones still run
+                for st in range_constexpr(W2_STEPS):
+                    bw = fx.Vector(
+                        fx.ptr_load(
+                            c["interq"] + (pick * 48 + st * 16 + kb * 4),
+                            result_type=fx.Vector.make_type(4, fx.Int32),
+                        )
                     )
-                )
-                scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
-                bw = fx.Vector.from_elements(
-                    [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
-                )
-                sb = picked.select(scode, fx.Int32(UNIT_SCALE))
-                acc = mfma_scaled(
-                    ops[j * W2_STEPS + st],
-                    bw,
-                    acc,
-                    ops[nbs + j * W2_STEPS + st],
-                    sb,
-                    FP4,
-                    FP4,
-                    0,
-                    0,
-                )
-            # lane: rows 4 (lane / 16) + i of token lane % 16
-            if live & picked:
-                wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(
-                    fx.Float32
-                )
-                for i in range_constexpr(4):
-                    row = 4 * (lane // 16) + i
-                    fx.ptr_store(
-                        bf16_round(acc[i] * wt),
-                        c["contrib"] + ((t * TOPK + k) * ROWS + row),
+                    scode = fx.ptr_load(c["intsc"] + (pick * UG_GROUPS + st * 4 + kb))
+                    bw = fx.Vector.from_elements(
+                        [picked.select(bw[d], fx.Int32(0)) for d in range(4)], fx.Int32
                     )
-        b0 = nb
-        ops = ops_n
+                    sb = picked.select(scode, fx.Int32(UNIT_SCALE))
+                    acc = mfma_scaled(
+                        ops[j * W2_STEPS + st],
+                        bw,
+                        acc,
+                        ops[nbs + j * W2_STEPS + st],
+                        sb,
+                        FP4,
+                        FP4,
+                        0,
+                        0,
+                    )
+                # lane: rows 4 (lane / 16) + i of token lane % 16
+                if live & picked:
+                    wt = fx.ptr_load(rt["route"] + (t * 2 * TOPK + TOPK + k)).bitcast(
+                        fx.Float32
+                    )
+                    for i in range_constexpr(4):
+                        row = 4 * (lane // 16) + i
+                        fx.ptr_store(
+                            bf16_round(acc[i] * wt),
+                            c["contrib"] + ((t * TOPK + k) * ROWS + row),
+                        )
+            if const_expr(tl_k2):
+                mark(c, TL_DOWN_BATCH + fx.min(b0 // (WAVES * DOWN_BATCH), 3))
+            b0 = nb
+            ops = ops_n
+    _down_fold(c, rgd)
+
+
+@flyc.jit
+def _down_fold(c, rgd):
+    """The down task's (token, k) products in LDS folded in top-k order with a
+    bf16 rounding an add -> every rank's LATR."""
+    sent_latr = c.get("sent_latr", False)
+    s, tid = c["S"], c["tid"]
     gpu.barrier()
+    mark(c, TL_DOWN_MFMA)
     if tid < (ROWS // 2) * s:
         rp = tid % (ROWS // 2)
         tt = tid // (ROWS // 2)
@@ -1457,13 +1847,9 @@ def stage_sdown(c, j, ops):
             )
         else:
             put_final(c, j * ROWS + 2 * rp, tt, v0, v1, sent_final)
-    publish(
-        c["put"],
-        c["shrdy"],
-        fx.max(fx.min(j - lo, UP_TASKS - 1), 0),
-        fx.Int32(1),
-        (tid == 0) & mine,
-    )
+    # no flag, so no drain: a next task's weights (run_sdown_rest) stay in flight
+    if mine:
+        publish(c["put"], c["shrdy"], j - lo, fx.Int32(1), tid == 0)
     gpu.barrier()
 
 
@@ -1506,14 +1892,23 @@ def run_sdown_first(c, bid, w_sd):
 def run_sdown_rest(c, bid, w_sd):
     """The other 392 shared-down tasks (only the final reduce waits on them), on
     the CTAs past lnorm / up's (84 ..), after their down: off the latent-norm ->
-    up critical path."""
+    up critical path. A task's weights are issued a task ahead, the first
+    before H is polled."""
     r0 = LN0 + LN_TASKS  # 84: past the lnorm / up CTAs
     if bid >= r0:
-        load_h(c)
         lo = c["rank"] * UP_TASKS
-        for k in range(UP_TASKS + bid - r0, SD_TASKS, BLOCKS - r0):
-            j = (k + lo) % SD_TASKS
-            stage_sdown(c, j, gemv.loads(c["lane"], c["wave"], w_sd, j * ROWS, SI))
+        k = UP_TASKS + bid - r0
+        ops = gemv.loads(c["lane"], c["wave"], w_sd, (k + lo) % SD_TASKS * ROWS, SI)
+        load_h(c)
+        while k < SD_TASKS:
+            nxt = k + BLOCKS - r0
+            # past the last task: zero-range loads, no memory traffic
+            live = (nxt < SD_TASKS).select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
+            jn = (fx.min(nxt, SD_TASKS - 1) + lo) % SD_TASKS
+            ops_n = gemv.loads(c["lane"], c["wave"], w_sd, jn * ROWS, SI, nbytes=live)
+            stage_sdown(c, (k + lo) % SD_TASKS, ops)
+            k = nxt
+            ops = ops_n
 
 
 # ---------------------------------------------------------------- lnorm / up / reduce
@@ -1528,6 +1923,13 @@ def stage_lnorm(c, j):
     t = fx.min(tid // 64, s - 1)
     cp = tid % 64
     col = j * 128 + 2 * cp
+    # issued before the wait on the rows, so the fetch overlaps it
+    w0 = fx.Float32(
+        fx.BFloat16(bo.buffer_load(rsrc(a["ln_w"]), col, vec_width=1, dtype=T.bf16))
+    )
+    w1 = fx.Float32(
+        fx.BFloat16(bo.buffer_load(rsrc(a["ln_w"]), col + 1, vec_width=1, dtype=T.bf16))
+    )
     if const_expr(sent_latr):
         # a dead thread holds a clamped copy of a live one's words: it must not
         # take them; re-armed once the LN rows are out
@@ -1545,24 +1947,31 @@ def stage_lnorm(c, j):
             TP,
         )
     lo, hi = bf16_round(lo), bf16_round(hi)
+    mark(c, 36)  # lnorm: LATR in
     sq = wave_sum(lo * lo + hi * hi)
-    if mine & (lane == 0):
-        c["put"](c["lmsq"], j * s + t, sq)
+    if const_expr(c.get("lmsq_w1", False)):
+        # wave 1 puts every token's sum: wave 0 pushed this CTA's down task to
+        # eight ranks, and a wave's store lands behind the ones before it
+        if mine & (lane == 0):
+            fx.ptr_store(sq, red + (LMSQ_OFF + t))
+        gpu.barrier()
+        if (tid >= 64) & (tid < 64 + s):
+            c["put"](
+                c["lmsq"], j * s + (tid - 64), fx.ptr_load(red + (LMSQ_OFF + tid - 64))
+            )
+    else:  # noqa: PLR5501 (a traced `if` under a compile-time `else`)
+        if mine & (lane == 0):
+            c["put"](c["lmsq"], j * s + t, sq)
     gpu.barrier()
     if mine & (lane < LN_TASKS):
         v = c["poll"]([(c["lmsq"], lane * s + t, 1)])[0][0]
         fx.ptr_store(f32_of(v), red + (t * 32 + lane))
     gpu.barrier()
+    mark(c, 37)  # lnorm: LMSQ in
     tot = fx.ptr_load(red + t * 32)
     for q in range_constexpr(1, LN_TASKS):
         tot = tot + fx.ptr_load(red + (t * 32 + q))
     r = hw_rsq(tot * fx.Float32(1.0 / LAT) + fx.Float32(c["ln_eps"]))
-    w0 = fx.Float32(
-        fx.BFloat16(bo.buffer_load(rsrc(a["ln_w"]), col, vec_width=1, dtype=T.bf16))
-    )
-    w1 = fx.Float32(
-        fx.BFloat16(bo.buffer_load(rsrc(a["ln_w"]), col + 1, vec_width=1, dtype=T.bf16))
-    )
     y = (
         fx.Vector.from_elements([lo * r * w0, hi * r * w1], fx.Float32)
         .to(fx.BFloat16)
@@ -1597,23 +2006,28 @@ def stage_up(c, j):
         if tid == 0:
             c["poll"]([(c["shrdy"], j, 1)])
     gpu.barrier()
+    mark(c, 38)  # up: LNRDY / SHRDY in
+    # SHP's word (SHRDY is in) issued ahead of the rows' loads, so its latency
+    # overlaps theirs; a thread past the rows reads a clamped copy it drops
+    rp = tid % (ROWS // 2)
+    tt = fx.min(tid // (ROWS // 2), s - 1)
+    w = fx.Int32(
+        bo.buffer_load(
+            rsrc(c["shp"]),
+            (tt * UP_N + j * ROWS + 2 * rp) // 2,
+            vec_width=1,
+            dtype=T.i32,
+            cache_modifier=CM_DEV,
+        )
+    )
     lrow = LAT + gemv.LDS_PAD
     gemv.dev_rows_to_lds(tid, c["ln"], LAT, s, c["xl"], lrow)
+    mark(c, 39)  # up: LN rows in LDS
     acc = gemv.mfmas(lane, wave, c["xl"], lrow, LAT, s, ops)
     fx.ptr_store(acc, red + (wave * 64 + lane) * 4)
     gpu.barrier()
+    mark(c, 40)  # up: GEMV done
     if tid < (ROWS // 2) * s:
-        rp = tid % (ROWS // 2)
-        tt = tid // (ROWS // 2)
-        w = fx.Int32(
-            bo.buffer_load(
-                rsrc(c["shp"]),
-                (tt * UP_N + j * ROWS + 2 * rp) // 2,
-                vec_width=1,
-                dtype=T.i32,
-                cache_modifier=CM_DEV,
-            )
-        )
         v0 = bf16_round(bf_lo(w) + row_sum(red, 2 * rp, tt))
         v1 = bf16_round(bf_hi(w) + row_sum(red, 2 * rp + 1, tt))
         put_final(c, row0 + 2 * rp, tt, v0, v1, sent_final)
@@ -1651,6 +2065,10 @@ def stage_reduce(c, j):
         else:
             t, cp = tid // 64, tid % 64
         col = j * 128 + 2 * cp
+        if const_expr(fold):
+            # issued before the wait on FINAL, so the fetch overlaps it: the seam
+            # drained this store before XRDY, which the H this CTA polled follows
+            pw = ld_i32(prefix, (t * HIDDEN + col) // 2, CM_DEV)
         if const_expr(sent_final):
             lo, hi = sent_sum(c["finals_own"], col, t, s, HIDDEN, TP, rearm=False)
         else:
@@ -1663,9 +2081,7 @@ def stage_reduce(c, j):
         o_lo, o_hi = lo, hi
         if const_expr(fold):
             # out + the updated prefix, as torch's bf16 add: each operand
-            # rounded to bf16, the sum in fp32, rounded once more. The seam
-            # stored the prefix device-coherent, causally before FINAL.
-            pw = ld_i32(prefix, (t * HIDDEN + col) // 2, CM_DEV)
+            # rounded to bf16, the sum in fp32, rounded once more
             o_lo = bf16_round(bf16_round(lo) + bf_lo(pw))
             o_hi = bf16_round(bf16_round(hi) + bf_hi(pw))
         w = (

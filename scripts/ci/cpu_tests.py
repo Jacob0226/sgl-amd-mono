@@ -1,12 +1,14 @@
-"""The AMD PR test's first stage: every test under ``test/unit`` on a CPU runner.
+"""unit-tests on a CPU runner: every test under ``test/unit``, on every push. A
+fast first look: the verdict is ``unit-tests`` in ``common``, in the SGLang image.
 
     python scripts/ci/cpu_tests.py --pr pr --base base --out cpu-tests
 
 Runs ``pytest test/unit`` in the PR's checkout and, with ``--base``, in its base
 branch's, against the same SGLang source (``PYTHONPATH``), and fails on the PR's
 new failures only: a test that fails on the base branch too, with the same message
-(``report._same_failure``), is the base branch's. Without ``--base`` (a push to
-main) every failure fails. Prints a markdown summary for the job summary.
+(``run_model.same_failure``), is the base branch's. A push to main is compared with the
+commit before it. Without ``--base`` (a branch's first push) every failure fails.
+Prints a markdown summary for the job summary; pytest's own output goes to stderr.
 """
 
 import argparse
@@ -18,11 +20,11 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from report import _same_failure  # noqa: E402
-from run_model import failure_signature  # noqa: E402
+from run_model import failure_signature, same_failure  # noqa: E402
 
 TIMEOUT = 1800
-# a failure that only says this runner lacks AITER or a GPU
+# a failure that only says this runner lacks AITER or a GPU: `common` runs such a
+# test, in the SGLang image
 NEEDS_GPU = re.compile(
     r"No module named '(aiter|flydsl\._mlir)|No CUDA GPUs are available"
     r"|Torch not compiled with CUDA enabled|Found no NVIDIA driver|no HIP GPUs"
@@ -49,6 +51,7 @@ def run_unit(src: Path, xml: Path) -> dict:
             ],
             cwd=src,
             timeout=TIMEOUT,
+            stdout=sys.stderr,  # stdout is the job summary
         ).returncode
     except subprocess.TimeoutExpired:
         rc = 124
@@ -97,12 +100,12 @@ def main():
     out = Path(args.out).resolve()
     out.mkdir(parents=True, exist_ok=True)
 
-    pr = run_unit(Path(args.pr), out / "unit-pr.xml")
-    base = run_unit(Path(args.base), out / "unit-base.xml") if args.base else None
+    pr = run_unit(Path(args.pr), out / "unit-tests-pr.xml")
+    base = run_unit(Path(args.base), out / "unit-tests-base.xml") if args.base else None
     sglang = os.environ.get("SGLANG_SHA", "?")
 
     lines = [
-        "## static-checks (unit + sglang contract)",
+        "## unit-tests (CPU)",
         "",
         f"`test/unit` on CPU against SGLang `{sglang}`: "
         f"{pr['passed']} passed, {pr['failed']} failed, {pr['skipped']} skipped "
@@ -117,8 +120,8 @@ def main():
         )
         print("\n".join(lines))
         return 1
-    # what this runner cannot run (no AITER, no GPU) is `common`'s to judge, on a
-    # GPU node: a new test that needs them does not fail here
+    # what this runner cannot run (no AITER, no GPU) is `common`'s to judge, in the
+    # SGLang image on a GPU node: a new test that needs them does not fail here
     gpu_only = sorted(pr["gpu_only"])
     failed = sorted(i for i in pr["failed_msgs"] if i not in gpu_only)
     if base is None:
@@ -129,7 +132,7 @@ def main():
         new = [
             i
             for i in failed
-            if not _same_failure(pr["failed_msgs"][i], base["failed_msgs"].get(i))
+            if not same_failure(pr["failed_msgs"][i], base["failed_msgs"].get(i))
         ]
         known = [i for i in failed if i not in new]
         why = ""
@@ -143,7 +146,7 @@ def main():
         return 1
     if gpu_only:
         lines.append(
-            f"➖ {len(gpu_only)} need AITER or a GPU; `common` runs them on a GPU node: {_names(gpu_only)}"
+            f"➖ {len(gpu_only)} need AITER or a GPU; `test (common)` runs them, in the SGLang image: {_names(gpu_only)}"
         )
     if known:
         lines.append(

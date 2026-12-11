@@ -47,3 +47,10 @@ def stamp_flush(on, tls, tl, tid, bid, points):
                 ),
                 fx.ptr_load(tls + tid),
             )
+
+
+def mark(c, k):
+    """K2's finer points (``c["tl_k2"]``: its timeline build only), inside the
+    stages other launches share: nothing in theirs."""
+    if c.get("tl_k2", False):
+        stamp(True, c["tls"], c["tid"], k)

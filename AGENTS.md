@@ -5,7 +5,10 @@ plugin: `sgl_amd_mono/__init__.py` maps each HF architecture (and, where two
 models share one, its model type) to a spec (`SPECS`), and SGLang imports that
 spec only when the server runs with `--enable-amd-monokernel`. The spec admits
 or refuses the setup, builds the kernels after the model loads, and runs the
-steps it covers; every other step runs SGLang's own code.
+steps it covers; every other step runs SGLang's own code. A model with a second
+implementation of its monokernels (another kernel language, e.g. Gluon) lists it
+in `IMPLEMENTATIONS`, which `--enable-amd-monokernel <name>` selects; `SPECS`
+stays its default.
 
 This is the guide for contributing to this repository, written for coding
 agents. Read it before you edit anything. It has three parts:
@@ -66,6 +69,13 @@ breaks (see [The SGLang contract](#the-sglang-contract)).
   has, copy it and change the copy, so each can be tuned or removed alone; the
   model picks the directory once, from `common/arch.py`. A few Muse Spark files
   still branch on `GFX1250`; do not add more.
+- **A second implementation is a package of its own.** It lives in
+  `sgl_amd_mono/<model>/<name>/` (its `spec.py` and its ISA directories) and is
+  registered in `IMPLEMENTATIONS[<name>]`. Its spec has its own name, widths and
+  refusals. It shares the model's host code (the HF config constants,
+  `weights.py`, `check.py`) but not the other implementation's kernels: as with
+  ISA directories, copy a kernel rather than import it. Moving a model's default
+  to another implementation is a change of its path in `SPECS`.
 - Do not patch SGLang internals from this package. To replace an SGLang op from
   the plugin, check the first call against SGLang's bit for bit, agree on the
   verdict across ranks, and keep SGLang's op where they disagree
@@ -197,9 +207,8 @@ A reviewer checks each of these on every kernel PR:
 - A new model adds, in the same PR: its entries in `SPECS`, its unit, kernel and
   serving tests and its recipe under `test/e2e/`, its entry in
   `scripts/ci/models.py`, a `README.md` in its package, one row in the README's
-  supported-models table, and one line in `.github/CODEOWNERS` naming its owner.
-  The CI's scripts come from the base branch, so until that entry merges the
-  author gives the model's results by hand.
+  supported-models table. The CI's scripts come from the base branch, so until
+  that entry merges the author gives the model's results by hand.
 - Stage files by name. A GPU fault can leave core dumps in the working
   directory; set `HSA_DISABLE_COREDUMP_ON_EXCEPTION=1` when running GPU tests.
 
@@ -219,16 +228,19 @@ A reviewer checks each of these on every kernel PR:
 | | Unit tests | Kernel tests | Serving tests |
 | --- | --- | --- | --- |
 | Location | `test/unit/` | `test/kernels/` | `test/e2e/` |
-| Runs on | a GitHub-hosted CPU runner, then a GPU node | the CI's MI355X nodes | the CI's MI355X nodes |
-| Started by | every push to a PR | the `run-ci` label | the `run-ci` label |
+| CI check | `unit-tests` | `kernel-tests` | `server-tests` |
+| Runs on | the CI's MI355X nodes, in the SGLang image (the `common` job); first on a GitHub-hosted CPU runner | the CI's MI355X nodes | the CI's MI355X nodes |
+| Started by | the `run-ci` label; the CPU run by every push to a PR | the `run-ci` label | the `run-ci` label |
 | Checks | the specs' admission and refusals, the SGLang contract, the digests | each launch against SGLang's reference ops | routing, KL against prefill, GSM8K, the fault stop |
 
-[scripts/ci/README.md](scripts/ci/README.md) has the stages, the tiers, which
-models a PR runs (`scripts/ci/models.py`), the nightly and weekly runs, and the
-gate. In short, with `run-ci` the PR test runs, for each model the PR touches:
-the server check, the serving tests, the kernel tests and timing scripts, then
-GSM8K with the monokernels on and off and the speed test against the base
-branch. It fails on a failing test, a server that logs no routing, a significant
+[scripts/ci/README.md](scripts/ci/README.md) has the checks, the table of which
+run when, which models a PR runs (`scripts/ci/models.py`), the nightly and weekly
+runs, and the gate. In short, with `run-ci` the PR test runs `unit-tests` and the shared
+`kernel-tests` (the `common` job), then, for each model the PR touches: `server-startup`, `server-tests`, `kernel-tests` and `kernel-speed`,
+then `server-accuracy` (GSM8K with the monokernels on and off) when the model's own
+code changed, and `server-speed` against the base branch when the model's or the
+shared code changed. It stops at the first
+check that fails. It fails on a failing test, a server that logs no routing, a significant
 GSM8K loss with the monokernels on, or a median TPOT more than 5% worse than
 the base branch at a covered concurrency.
 
@@ -238,8 +250,8 @@ the base branch at a covered concurrency.
   admission and each refusal reason, the plan and its widths, and the SGLang
   contract.
 - **Kernel tests** compare each launch with SGLang's reference ops at every TP
-  size and every width the spec declares (a PR run samples the widths; the
-  nightly sweeps them). Add a test of the graph replay across widths, and of the
+  size and every width the spec declares (with `MONO_CI_QUICK_KERNELS=1` a PR run and the nightly may sample the widths; the
+  weekly run sweeps them). Add a test of the graph replay across widths, and of the
   fail-stop: inject a stall on one rank and require every rank to stop.
 - **Serving tests** launch the model's recipe with and without
   `--enable-amd-monokernel` and check that the covered steps are routed, the

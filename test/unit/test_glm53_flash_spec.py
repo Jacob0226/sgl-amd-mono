@@ -688,12 +688,6 @@ class _Processor:
         return self._get_logits(hidden, lm_head, forward_batch)
 
 
-# SGLang's layer_boundary import reaches torch.cuda.get_device_properties
-_needs_gpu = pytest.mark.skipif(
-    not torch.cuda.is_available(), reason="SGLang's layer_boundary needs a visible GPU"
-)
-
-
 def _routed_step(monkeypatch, capture=None):
     """One routed decode step of 1 row on fake launches: every layer adds 1 to x; the
     last layer's hc_post adds 100 to x, the stream mean keeps it, the final norm
@@ -761,7 +755,6 @@ def _routed_step(monkeypatch, capture=None):
     )
 
 
-@_needs_gpu
 def test_a_routed_step_runs_every_layer_and_the_tail(monkeypatch):
     r = _routed_step(monkeypatch)
     calls, built = r.calls, r.built
@@ -784,7 +777,6 @@ def test_a_routed_step_runs_every_layer_and_the_tail(monkeypatch):
     assert all(rt.steps == 0 for (w, _), rt in r.runtimes.items() if w != 2)
 
 
-@_needs_gpu
 def test_a_step_that_captures_hidden_states_hands_on_the_normed_rows(monkeypatch):
     # capture on: the final norm's rows of the last layer's output, (45 + 100) x 2,
     # which the logits processor stores as the step's hidden states
@@ -870,7 +862,6 @@ def _build_keys(monkeypatch, temporal, widths=(2, 4, 8), fp8=False, kv_fp8=False
     return keys
 
 
-@_needs_gpu
 def test_a_bf16_state_pool_builds_every_kda_launch_for_a_bf16_state(monkeypatch):
     # layer 0 (from the tokens), the dense layers and the KDA layers update a KDA
     # state; the sparse-attention layers and the tail do not
@@ -920,7 +911,6 @@ def _kda_cache(rec, ir, slots=3, heads=2, p3=6, rows=2, verify=4):
     )
 
 
-@_needs_gpu
 def test_a_kda_layer_binds_an_f32_or_bf16_state_and_scratch_of_its_dtype():
     attn = SimpleNamespace(conv_w=torch.zeros(6), a_log=torch.zeros(2))
 
