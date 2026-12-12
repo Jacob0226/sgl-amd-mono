@@ -650,6 +650,7 @@ class _Op:
 
     def __init__(self, i, calls):
         self.i, self.calls = i, calls
+        self.rt = SimpleNamespace(key=SimpleNamespace(kv_fp8=False))
 
     def launch(self, x, residual, post, comb, **kw):
         self.calls.append((self.i, kw))
@@ -719,7 +720,9 @@ def _routed_step(monkeypatch, capture=None):
     monkeypatch.setattr(
         flash._Built, "_bind_kda", staticmethod(lambda L, kda, verify: None)
     )
-    monkeypatch.setattr(flash._Built, "_bind_dsa", staticmethod(lambda L, verify: None))
+    monkeypatch.setattr(
+        flash._Built, "_bind_dsa", staticmethod(lambda L, verify, kv_fp8: None)
+    )
     slots = torch.tensor([5], dtype=torch.int32)
     linear = SimpleNamespace(
         forward_metadata=SimpleNamespace(mamba_cache_indices=slots),
@@ -881,7 +884,6 @@ def test_a_bf16_state_pool_builds_every_kda_launch_for_a_bf16_state(monkeypatch)
             assert k.state_bf16 == (bf16 and kind(k) in ("embed", "dense", "kda")), k
 
 
-@_needs_gpu
 @pytest.mark.parametrize("fp8", [False, True])
 def test_block_fp8_experts_build_every_moe_launch_for_fp8_experts(monkeypatch, fp8):
     keys = _build_keys(monkeypatch, torch.float32, fp8=fp8)
@@ -890,12 +892,55 @@ def test_block_fp8_experts_build_every_moe_launch_for_fp8_experts(monkeypatch, f
         assert k.expert_fp8 == (fp8 and moe), k
 
 
-@_needs_gpu
 @pytest.mark.parametrize("kv_fp8", [False, True])
 def test_fp8_kv_builds_every_dsa_launch_for_an_fp8_mla_cache(monkeypatch, kv_fp8):
     keys = _build_keys(monkeypatch, torch.float32, kv_fp8=kv_fp8)
     for k in keys:
         assert k.kv_fp8 == (kv_fp8 and k.dsa), k
+
+
+@pytest.mark.parametrize(
+    "kv_fp8, dtype, row, bound",
+    [
+        (True, torch.float8_e4m3fn, 512, True),
+        (False, torch.bfloat16, 512, True),
+        (False, torch.bfloat16, 576, True),
+        # a cache of the other dtype: the kernel would read its bytes as its own
+        (False, torch.float8_e4m3fn, 512, False),
+        (True, torch.bfloat16, 512, False),
+        # the scaled E4M3 row of the other DSA backends: 512 values, 4 f32 scales,
+        # then the bf16 rope
+        (True, torch.float8_e4m3fn, 656, False),
+    ],
+    ids=["E4M3", "bf16", "bf16 with rope", "E4M3 on bf16", "bf16 on E4M3", "scaled"],
+)
+def test_a_dsa_layer_binds_only_the_mla_cache_its_launch_was_built_for(
+    monkeypatch, kv_fp8, dtype, row, bound
+):
+    import sglang.srt.model_executor.forward_context as forward_context
+
+    from sgl_amd_mono.glm53_flash.gfx950.runner import INDEX_BLOCK_POOLS
+
+    kv = torch.zeros(130, 1, row, dtype=dtype)
+    pool = SimpleNamespace(
+        get_key_buffer=lambda i: kv,
+        get_index_k_with_scale_buffer=lambda i: torch.zeros(
+            4, INDEX_BLOCK_POOLS * 132, dtype=torch.uint8
+        ),
+        get_compress_tail_buffers=lambda i: (
+            torch.zeros(130, 8, 128, dtype=torch.bfloat16),
+            torch.zeros(130, 8, 128, dtype=torch.bfloat16),
+        ),
+    )
+    monkeypatch.setattr(forward_context, "get_token_to_kv_pool", lambda: pool)
+    L = flash._Layer(3, None, "dsa", None)
+    if bound:
+        flash._Built._bind_dsa(L, 4, kv_fp8)
+        assert L.caches.kv_cache.dtype == dtype
+        assert L.caches.kv_cache.shape == (130, row)
+    else:
+        with pytest.raises(RuntimeError, match="MLA cache"):
+            flash._Built._bind_dsa(L, 4, kv_fp8)
 
 
 def _kda_cache(rec, ir, slots=3, heads=2, p3=6, rows=2, verify=4):

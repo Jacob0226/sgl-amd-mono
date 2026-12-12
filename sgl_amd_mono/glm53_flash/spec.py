@@ -92,6 +92,7 @@ SGLANG_READS = {
         "enable_hisparse",
         "expert_distribution_recorder_mode",
         "watchdog_timeout",
+        "kv_cache_dtype",
     ),
     "srt/configs/glm5_next.py": (
         "num_hidden_layers",
@@ -662,7 +663,7 @@ class _Built:
                     forward_batch, L.state.conv_state, L.state.rec_state, slots, L.i
                 )
         else:
-            self._bind_dsa(L, V)
+            self._bind_dsa(L, V, op.rt.key.kv_fp8)
             rows, page_table = plan.state["dsa_rows"]
             out = op.launch(*ins, caches=L.caches, rows=rows, page_table=page_table)
         if checking:
@@ -737,7 +738,7 @@ class _Built:
         )
 
     @staticmethod
-    def _bind_dsa(L: _Layer, verify: int) -> None:
+    def _bind_dsa(L: _Layer, verify: int, kv_fp8: bool) -> None:
         from sglang.srt.model_executor.forward_context import get_token_to_kv_pool
 
         from sgl_amd_mono.glm53_flash.gfx950.runner import (
@@ -765,15 +766,17 @@ class _Built:
             return
         reasons = []
         # HIP TileLang / AITER / Triton: raw per-tensor E4M3 [slots, 512], no scales;
-        # bf16 is the same layout at 2 bytes a value
+        # bf16 is the same layout at 2 bytes a value. The kernel was built for one
+        # of them, and reads the other's bytes as its own
+        dtype = torch.float8_e4m3fn if kv_fp8 else torch.bfloat16
         if (
-            kv.dtype not in (torch.bfloat16, torch.float8_e4m3fn)
-            or kv.shape[1] < 512
+            kv.dtype != dtype
+            or (kv.shape[1] != 512 if kv_fp8 else kv.shape[1] < 512)
             or kv.stride(1) != 1
         ):
             reasons.append(
-                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, needs bf16 or "
-                "fp8_e4m3 [slots, >= 512] with unit stride"
+                f"MLA cache {kv.dtype} {tuple(kv.shape)} {kv.stride()}, the kernel "
+                f"needs {dtype} [slots, {'' if kv_fp8 else '>= '}512] with unit stride"
             )
         if (
             idx.dtype != torch.uint8
