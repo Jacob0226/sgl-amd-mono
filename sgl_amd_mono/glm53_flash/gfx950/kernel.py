@@ -54,7 +54,6 @@ from sgl_amd_mono.common.ops import (
     div_rn,
     fp8_pack4,
 )
-from sgl_amd_mono.common.ops import fp8_roundtrip as _fp8_roundtrip
 from sgl_amd_mono.common.ops import fp8_to_bf16x8 as _fp8_to_bf16x8
 from sgl_amd_mono.common.ops import fresh as fresh_i32
 from sgl_amd_mono.common.ops import hw_exp as _exp
@@ -2833,8 +2832,7 @@ def build_flash_kernel(key: FlashBuild):
                 ) * fx.Int64(KV_ITEM)
                 r_kv = _rsrc(row_addr)
                 if const_expr(CACHE_FP8):
-                    rounded = bf16_round(value)
-                    kvn, _ = _fp8_roundtrip(rounded, rounded)
+                    kvn = bf16_round(value)
                     pair = fx.Int32(
                         rocdl.cvt_pk_fp8_f32(
                             T.i32, kvn, _xshfl(kvn, 1), fx.Int32(0), False

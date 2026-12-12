@@ -23,7 +23,9 @@ values, its written state and verify scratch the f32 ones rounded to bf16.
 ``--fp8-experts``: the experts block FP8 (as the zai-org checkpoint loads), else
 MXFP4; ``--check-moe`` (``ffn`` with ``--fp8-experts``): the MoE's output against an
 f32 MoE on the launch's own FFN input, slots and route weights; ``--fp8-kv``: the
-MLA latent cache as raw per-tensor E4M3 (HIP TileLang / AITER layout), else bf16."""
+MLA latent cache as raw per-tensor E4M3 (HIP TileLang / AITER layout), else bf16;
+``--check-kv-fp8`` (``dsa``): the launch on the E4M3 cache writes the bf16-cache
+launch's rows narrowed to E4M3 and, on a zero KV norm weight, equals it."""
 
 import argparse
 import os
@@ -563,6 +565,59 @@ def compare_shuffled(args, rank, tp, group, device) -> bool:
         flush=True,
     )
     return same_out and same_cache and wrote
+
+
+def check_kv_fp8(args, rank, tp, group, device) -> bool:
+    """A sparse-attention launch on the raw E4M3 MLA cache against the bf16-cache
+    launch on the same values (the E4M3 cache widened to bf16): the E4M3 launch's
+    MLA cache equals the bf16 launch's narrowed to E4M3, with its rows written, and
+    the index cache and kpool rings are equal. A row attends to its own latent as
+    each cache stores it, so the outputs are compared on a zero KV norm weight
+    (its latent 0 in both caches): equal outputs too."""
+    rts, ok = [], True
+    if args.kind != "dsa":
+        raise SystemExit("--check-kv-fp8 takes --kind dsa")
+    for zero in (False, True):
+        runs = {}
+        for fp8 in (True, False):
+            side = argparse.Namespace(**{**vars(args), "fp8_kv": fp8})
+            rt, launches, held, ins = build(side, "dsa", rank, tp, group, device)
+            rts.append(rt)
+            op, kw = launches[0]
+            if zero:
+                op.dsa.g_kv.zero_()
+            if fp8:
+                e4m3 = held[0].clone()
+            else:
+                held[0].copy_(e4m3.to(torch.bfloat16))
+            out = op.launch(*ins, **kw)
+            torch.cuda.synchronize()
+            runs[fp8] = (tuple(t.clone() for t in out), held)
+        (f_out, f_held), (b_out, b_held) = runs[True], runs[False]
+        tag = "zero KV norm: " if zero else ""
+        pairs = [
+            (
+                "kv_cache",
+                f_held[0].view(torch.uint8),
+                b_held[0].to(torch.float8_e4m3fn).view(torch.uint8),
+            )
+        ]
+        pairs += zip(("idx_cache", "tail_k", "tail_g"), f_held[1:], b_held[1:])
+        if zero:
+            pairs += [
+                (f"output {n}", a, b) for n, (a, b) in enumerate(zip(f_out, b_out))
+            ]
+        for name, a, b in pairs:
+            same = torch.equal(a, b)
+            ok &= same
+            print(f"rank {rank}: {tag}{name} equal {same}", flush=True)
+        wrote = not torch.equal(f_held[0].view(torch.uint8), e4m3.view(torch.uint8))
+        ok &= wrote
+        print(f"rank {rank}: {tag}the E4M3 launch wrote its rows {wrote}", flush=True)
+    print(f"rank {rank}: E4M3 cache vs bf16 cache ({args.rows} rows) ok {ok}")
+    for rt in rts:
+        rt.close()
+    return ok
 
 
 # router weights and biases whose keys tie after bf16 rounding (see tie_router)
@@ -1717,6 +1772,11 @@ def main() -> int:
         action="store_true",
         help="MLA latent cache as raw per-tensor E4M3 (else bf16)",
     )
+    ap.add_argument(
+        "--check-kv-fp8",
+        action="store_true",
+        help="a dsa launch on the E4M3 MLA cache vs on its values in bf16",
+    )
     ap.add_argument("--check-moe", action="store_true")
     ap.add_argument("--check-embed", action="store_true")
     ap.add_argument("--check-head", action="store_true")
@@ -1749,6 +1809,7 @@ def main() -> int:
         (args.check_routing, check_routing),
         (args.check_keys, check_keys),
         (args.check_dense, check_dense),
+        (args.check_kv_fp8, check_kv_fp8),
         (args.check_moe, check_moe),
         (args.check_embed, check_embed),
         (args.check_head, check_head),
