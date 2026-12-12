@@ -154,6 +154,7 @@ from .layout import (
     down_prefetch_batch,
     down_x_words,
     fp8_kv_upper_pair_lane,
+    grouped_split,
     grouped_units_max,
     isel_slices,
     layout,
@@ -5139,15 +5140,22 @@ def build_flash_kernel(key: FlashBuild):
             def pick(first, n, j):
                 return lds_ld(rti, RT_PICK + first + fx.min(j, n - 1))
 
-            def cta_tasks(stage, total):
-                b = start(stage)
-                return b * total // G, (b + 1) * total // G
+            # a CTA's up/gate and down tasks (equal bytes) add up to an equal share
+            # of both (the two stages start at the same CTA)
+            N_UG_C = expert_inter // UG_BLK
+            DN_NK = expert_inter // 128
+            RGW = max(1, 16 // DN_NK)
+            HC = RGW * WAVES * 16
+            assert not EXPERT_FP8 or 8 % RGW == 0
+            N_HC = HIDDEN // HC
+            assert base["down"] == base["ug"]
+            ug_lo, ug_hi, dn_lo, dn_hi = grouped_split(
+                start("ug"), n_units * N_UG_C, n_units * N_HC, G
+            )
 
             # ---- up/gate: a wave the gate and up row groups of 4 of the 32 K units
-            N_UG_C = expert_inter // UG_BLK
             ug_red = xs + UNIT_ROWS * XW if UG_RED_IN_X else red
-            lo, hi = cta_tasks("ug", n_units * N_UG_C)
-            for ti in range(lo, hi, 1):
+            for ti in range(ug_lo, ug_hi, 1):
                 ti = fx.Int32(ti)
                 u = ti // N_UG_C
                 c = ti % N_UG_C
@@ -5201,7 +5209,7 @@ def build_flash_kernel(key: FlashBuild):
                     )
 
                 units = [g_unit(q) for q in range(UG_RG * UG_KU)]
-                if (ti == lo) | (c == 0):
+                if (ti == ug_lo) | (c == 0):
                     gpu.barrier()
                     stage_xq(
                         [
@@ -5266,25 +5274,12 @@ def build_flash_kernel(key: FlashBuild):
                         put(mb("prob"), p, lds_ld(dnw, p))
 
             # ---- down: a wave RGW row groups of every K unit of its picks' mid
-            DN_NK = expert_inter // 128
-            RGW = max(1, 16 // DN_NK)
-            HC = RGW * WAVES * 16
-            assert not EXPERT_FP8 or 8 % RGW == 0
-            N_HC = HIDDEN // HC
             MW = expert_inter // 4
             MB = expert_inter // 32
             GDN_W_BYTES, GDN_S_BYTES = expert_bytes(HIDDEN, expert_inter)
             NWQ = UNIT_ROWS * MW // 2 // THREADS
             assert NWQ * THREADS * 2 == UNIT_ROWS * MW and UNIT_ROWS * MB <= THREADS
-            # a CTA's down tasks bring its up/gate and down tasks (equal bytes) to an
-            # equal share of both: its range is the prefix of those shares less the
-            # prefix of its up/gate ones (the two stages start at the same CTA)
-            assert base["down"] == base["ug"]
-            b_ug = start("ug")
-            n_ug, n_all = n_units * N_UG_C, n_units * (N_UG_C + N_HC)
-            lo = b_ug * n_all // G - b_ug * n_ug // G
-            hi = (b_ug + 1) * n_all // G - (b_ug + 1) * n_ug // G
-            for ti in range(lo, hi, 1):
+            for ti in range(dn_lo, dn_hi, 1):
                 ti = fx.Int32(ti)
                 u = ti // N_HC
                 hc = ti % N_HC
@@ -5327,7 +5322,7 @@ def build_flash_kernel(key: FlashBuild):
                     )
 
                 units = [[d_unit(r, kc) for kc in range(DN_NK)] for r in range(RGW)]
-                if (ti == lo) | (hc == 0):
+                if (ti == dn_lo) | (hc == 0):
                     gpu.barrier()
                     specs = []
                     for q in range_constexpr(NWQ):

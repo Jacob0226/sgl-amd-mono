@@ -184,6 +184,23 @@ def grouped_units_max(samples: int) -> int:
     return min(N_EXPERTS, routed) + routed // UNIT_ROWS + (samples + 15) // 16
 
 
+def grouped_split(cta, n_ug, n_dn, ctas: int):
+    """``(ug lo, ug hi, down lo, down hi)``: CTA ``cta``'s grouped MoE up/gate and down
+    tasks (equal bytes). The two stages' tasks, interleaved evenly, are cut into
+    ``ctas`` equal ranges, so a CTA's two ranges add up to an equal share and each
+    stage's ranges partition its tasks in CTA order. Plain ints, or the kernel's
+    run-time ones."""
+    n_all = n_ug + n_dn
+
+    def at(b):
+        t = b * n_all // ctas
+        u = t * n_ug // n_all
+        return u, t - u
+
+    (ug_lo, dn_lo), (ug_hi, dn_hi) = at(cta), at(cta + 1)
+    return ug_lo, ug_hi, dn_lo, dn_hi
+
+
 def sample_wave_batches(samples: int) -> int:
     return (samples + WAVES - 1) // WAVES
 
