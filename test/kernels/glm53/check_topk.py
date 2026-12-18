@@ -1,5 +1,5 @@
 """Exact top-k check of the GLM-5.3 indexer launch at chosen contexts, under torchrun
-(TP 4 or 8):
+(TP 2, 4 or 8):
 
     torchrun --nproc-per-node 8 test/kernels/glm53/check_topk.py --pos 8447,131071 \\
         [--rows 2,4,8] [--caches random,ties,zeros,recent] [--rowsets serving,mixed,chain]
@@ -29,8 +29,10 @@ flipped (``score_err``) must each fail. Index caches: ``random`` (check_layer's)
 ``ties`` (four keys repeated over every position, so the k-th score falls in a tie),
 ``zeros`` (every cached key 0) and ``recent`` (each live row's last 4,096 keys scaled
 8x over check_layer's scale). Row sets: ``serving`` (time_layers.py's), ``mixed`` (one request a row, at
-``--pos`` and below, some under 2,048 keys) and ``chain`` (one request's rows, as a
-verify step of a draft chain as long as the width). ``--dump DIR``: every row's
+``--pos`` and below, some under 2,048 keys), ``chain`` (one request's rows, as a
+verify step of a draft chain as long as the width) and, as in check_layer.py, ``vN``
+(verify rows, N a request, each request's from ``--pos`` on) and ``vNpM`` (the same
+with M pad rows after the live ones). ``--dump DIR``: every row's
 scores and list as SHA-256 digests, in check_layer.py's format for its ``--compare``.
 Prints a ``TOPK`` line per step and ``TOPK_RESULT exact=True`` when all pass."""
 
@@ -193,8 +195,21 @@ def rows_of(rowset: str, width: int, pos: int):
         return tl.serving_rows(width, pos)
     if rowset == "chain":
         return [pos + s for s in range(width)], [0] * width
+    if rowset.startswith("v"):
+        chain, _, padding = rowset[1:].partition("p")
+        tokens, pad = int(chain), int(padding or 0)
+        live = width - pad
+        return (
+            [pos + s % tokens for s in range(live)] + [None] * pad,
+            [s // tokens for s in range(live)] + [0] * pad,
+        )
     assert rowset == "mixed", rowset
+    # a position a row, up to the widest launch (check_layer.py's POSITIONS)
     mixed = [pos, 1500, pos // 2, 300, pos - 7, 2047, 2048, 9000]
+    mixed += [3000, 700, 4096, 2049, 6000, 1024, 8000, 2100]
+    assert len(mixed) >= width, (
+        f"{width} rows: the mixed rowset has {len(mixed)} positions"
+    )
     return [min(p, pos) for p in mixed[:width]], list(range(width))
 
 
@@ -260,6 +275,7 @@ def main() -> int:
     ap.add_argument("--layers", type=int, default=2, help="launches a step")
     ap.add_argument("--steps", type=int, default=2)
     ap.add_argument("--kv", choices=("bf16", "fp8"), default="fp8")
+    ap.add_argument("--mxfp4", action="store_true")
     ap.add_argument("--deadline", type=float, default=60.0)
     ap.add_argument("--dump", default="", help="write the digests into DIR")
     args = ap.parse_args()
@@ -283,6 +299,7 @@ def main() -> int:
                         group,
                         device,
                         args,
+                        raw=False,
                     )
                     fill_index_cache(model, mode)
                     name = f"{args.kv}-{args.kind}-{mode}/p{pos}/{rowset}/w{W}"

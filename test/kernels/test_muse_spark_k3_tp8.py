@@ -179,7 +179,8 @@ def _worker(rank, rows, tpx, port, q, bf16_exp=False):
                 },
                 os.path.join(out, f"k3trace_r{rank}.pt"),
             )
-            q.put((rank, [0, 0, 0], 1.0, 1.0, 0.0))
+            # NaN: a traced run checks nothing, so the tests fail under K3_TRACE=1
+            q.put((rank, [0, 0, 0], float("nan"), float("nan"), 0.0))
             peers.close()
             return
         for step in range(2):

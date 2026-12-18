@@ -106,6 +106,11 @@ from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950._k3 import (
     wave_sum,
 )
 from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.layout import need
+from sgl_amd_mono.qwen38_a95b_mxfp4.gfx950.mono.ops import (
+    hadamard32_lds,
+    hadamard32_quad,
+    pack_bf16x8,
+)
 
 SOURCES = kernel_sources(__name__)
 
@@ -147,6 +152,7 @@ class K2Build(msgspec.Struct, frozen=True):
     eps: float = 1e-6  # post_attention_layernorm
     fse: bool = False  # the shared expert fused as expert 512
     oq: bool = False  # o_proj MXFP4 (ASM FP4 GEMM layout)
+    oh: bool = False  # o_proj rotated by Hadamard-32 (sgl-project/sglang#46059)
     # o_proj's input is core x sigmoid(gate) (bf16; the attention output gate
     # as Qwen3NextAttention applies it)
     og: bool = False
@@ -476,7 +482,7 @@ def run_oproj(c, oops):
     else:
         gemv.rows_to_lds(c["tid"], core, OK, c["S"], c["xl"], OK + gemv.LDS_PAD)
     if const_expr(c["oq"]):
-        quant_x(c, OK)
+        quant_x(c, OK, h32=c["oh"])
     for j in range_constexpr(OTASKS // BLOCKS):
         stage_o(c, c["bid"] + BLOCKS * j, oops[j])
 
@@ -592,36 +598,52 @@ def wait_x(c, klen, k0):
 
 
 @flyc.jit
-def quant_x(c, k=HIDDEN):
+def quant_x(c, k=HIDDEN, h32=False):
     """The rows of K ``k`` in LDS through MXFP4 in place, 1 x 32 blocks (RCEIL
     scale), 8 elements a lane (a block on 4 adjacent lanes: one 16 B LDS access
     a lane, conflict-free): the routed experts' activations, as the stock
     decode kernel takes them (the router and the shared expert read x
-    unquantized, before this), or an fp4 o_proj's core rows."""
+    unquantized, before this), or an fp4 o_proj's core rows. With ``h32`` each
+    block is rotated by Hadamard-32 first, for a projection whose weight
+    sgl-project/sglang#46059 rotated. A rotated quant with a block for each
+    2 lanes or more (K1; K2 from 4 rows) puts a whole block on one lane (four
+    16 B accesses), so the rotation and the amax need no other lane."""
     s, tid, xl = c["S"], c["tid"], c["xl"]
     xrow = k + gemv.LDS_PAD
-    nq = s * k // 8
+    # with fewer blocks than lanes, one lane a block idles lanes and is slower: 4 lanes a block then
+    n = 32 if h32 and s * k // 32 >= THREADS else 8  # elements a lane
+    nq = s * k // n
     for i in range_constexpr((nq + THREADS - 1) // THREADS):
         e = fx.min(tid + THREADS * i, nq - 1)
-        at = ((e // (k // 8)) * xrow + 8 * (e % (k // 8))) // 2
-        wv, code = _quad_scale(xl + at)
+        at = ((e // (k // n)) * xrow + n * (e % (k // n))) // 2
+        if const_expr(n == 32):
+            wvs, amax = hadamard32_lds(xl + at)
+            code = mx_scale(amax)
+        else:
+            wv, code = _quad_scale(xl + at, h32, tid)
+            wvs = [wv]
         sc = pow2(code)
-        q = fx.Int32(0)
-        for d in range_constexpr(4):
-            q = pk_fp4_bf16(q, wv[d], sc, d)
-        ys = [pk_bf16_fp4(q, sc, d) for d in range(4)]
-        if tid + THREADS * i < nq:
-            fx.ptr_store(fx.Vector.from_elements(ys, fx.Int32), xl + at)
+        for w in range_constexpr(len(wvs)):
+            q = fx.Int32(0)
+            for d in range_constexpr(4):
+                q = pk_fp4_bf16(q, wvs[w][d], sc, d)
+            ys = [pk_bf16_fp4(q, sc, d) for d in range(4)]
+            if tid + THREADS * i < nq:
+                fx.ptr_store(fx.Vector.from_elements(ys, fx.Int32), xl + at + 4 * w)
     gpu.barrier()
 
 
-def _quad_scale(ptr):
+def _quad_scale(ptr, h32=False, tid=None):
     """A lane's 8 bf16 at LDS ``ptr`` (4 words) and their 1 x 32 block's e8m0
-    code (the amax over the block's 4 lanes)."""
+    code (the amax over the block's 4 lanes); with ``h32`` the 8 of the rotated
+    block, rounded to bf16 as aiter rounds them before its amax."""
     wv = fx.Vector(fx.ptr_load(ptr, result_type=fx.Vector.make_type(4, fx.Int32)))
     vs = []
     for d in range_constexpr(4):
         vs += [bf_lo(wv[d]), bf_hi(wv[d])]
+    if h32:
+        wv = pack_bf16x8(hadamard32_quad(vs, tid))
+        vs = [half(wv[d]) for d in range(4) for half in (bf_lo, bf_hi)]
     amax = fx.Float32(0.0)
     for j in range_constexpr(8):
         amax = fx.max(amax, fx.Float32(fmath.absf(vs[j])))
@@ -1276,6 +1298,7 @@ def build(key: K2Build):
         return _BUILDS[key]
     s = key.tokens
     need(1 <= s <= L.MAX_TOKENS, f"{s} rows, the kernels take 1..{L.MAX_TOKENS}")
+    need(key.oq or not key.oh, "oh rotates the MXFP4 o_proj: it needs oq")
     lay = scratch_layout(key)
     # every width at the widest's offsets: a step's parity half never overlaps
     # the other half of a step of another width
@@ -1313,7 +1336,10 @@ def build(key: K2Build):
         rs: fx.Array[fx.Float32, 16, 16]
 
     keyed = key_tuple(key, SOURCES)
-    name = f"qwen38_mono_k2_s{s}_f{int(key.fse)}_o{int(key.oq)}_a{int(key.og)}"
+    name = (
+        f"qwen38_mono_k2_s{s}_f{int(key.fse)}_o{int(key.oq)}_a{int(key.og)}"
+        f"{'_h1' if key.oh else ''}"
+    )
 
     @flyc.kernel(name=name, known_block_size=[THREADS, 1, 1])
     def k2(
@@ -1385,6 +1411,7 @@ def build(key: K2Build):
                 "eps": key.eps,
                 "fse": key.fse,
                 "oq": key.oq,
+                "oh": key.oh,
                 "KT": kt,
                 "put": mb.put,
                 "put_bf": mb.put_bf,

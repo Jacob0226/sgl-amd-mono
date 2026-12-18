@@ -155,7 +155,16 @@ def check(args, S: int, rowset: str, rank: int, tp: int, group, device) -> bool:
     """One launch at width S against the op and the f32 MLP; rank 0 prints them."""
     positions, requests = cl.rows_of(S, rowset)
     model = cl.Model(
-        [args.kind], positions, requests, rank, tp, group, device, args, stop=True
+        [args.kind],
+        positions,
+        requests,
+        rank,
+        tp,
+        group,
+        device,
+        args,
+        stop=True,
+        similar=args.similar,
     )
     out = model.step()
     torch.cuda.synchronize()
@@ -203,8 +212,9 @@ def main() -> int:
     ap.add_argument("--kv", choices=("bf16", "fp8"), default="fp8")
     ap.add_argument("--deadline", type=float, default=60.0)
     ap.add_argument("--rel", type=float, default=0.01, help="largest rel to the op")
+    ap.add_argument("--similar", type=float, default=0.0, help="per-request row noise")
     args = ap.parse_args()
-    args.mxfp4, args.similar = True, 0.0
+    args.mxfp4 = True
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device("cuda", torch.cuda.current_device())

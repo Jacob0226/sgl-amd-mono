@@ -11,10 +11,10 @@ the tail (79 launches); ``model`` its MoE layers 3 to 77 (18 indexer and 57 shar
 launches); ``embed`` layer 0 alone and ``head`` the tail alone; ``shared``, ``index``
 and ``dense`` run ``--layers`` launches of one kind; ``nextn_index`` and ``nextn_shared``
 one NextN launch a step (``check_nextn.py``'s draft layer; the spec serves the first at
-4 and 8 rows, the second at 2, 4 and 8). The rows are those of the served decode
+4 to 16 rows, the second at 2 and 4). The rows are those of the served decode
 points at ``--pos``: one request and a pad row at 2 rows (one request without MTP),
-one request's 4 verify rows at 4 (MTP, one request), two requests' at 8 (MTP, two
-requests). After an eager step and 20 warm-up replays, each of ``--trials`` trials
+and at 4, 8, 12 and 16 rows the 4 verify rows of each of 1 to 4 requests (MTP).
+After an eager step and 20 warm-up replays, each of ``--trials`` trials
 replays the graph ``--reps`` times; rank 0 prints per-launch microseconds (trial
 time / (reps x launches)): the median, minimum and maximum over trials, the slowest
 rank's median, and whether every error word stayed clean."""
@@ -33,10 +33,17 @@ import check_layer as cl  # noqa: E402
 import check_nextn as cn  # noqa: E402
 
 
-def serving_rows(width: int, pos: int):
+def serving_rows(width: int, pos: int, verify_tokens: int = 0):
     """The served decode point's rows at ``width`` (positions, requests)."""
     if width == 2:
         return [pos, None], [0, 0]
+    if verify_tokens:
+        tokens = min(width, verify_tokens)
+        live = width // tokens * tokens
+        return (
+            [pos + s % tokens for s in range(live)] + [None] * (width - live),
+            [s // tokens for s in range(live)] + [0] * (width - live),
+        )
     return [pos + s % 4 for s in range(width)], [s // 4 for s in range(width)]
 
 
@@ -45,7 +52,7 @@ LAUNCHES = {"model": 75, "full": 78, "embed": 1, "head": 0}
 
 def _model(args, rows: int, rank: int, tp: int, group, device):
     """The launches a step of ``rows`` rows runs, and how many."""
-    positions, requests = serving_rows(rows, args.pos)
+    positions, requests = serving_rows(rows, args.pos, args.verify_tokens)
     if args.kind.startswith("nextn_"):
         kind, at = args.kind.removeprefix("nextn_"), (positions, requests)
         return cn.Draft(kind, rows, None, rank, tp, group, device, args, rows=at), 1
@@ -64,6 +71,8 @@ def _model(args, rows: int, rank: int, tp: int, group, device):
         stop=True,
         head=head,
         similar=args.similar,
+        # no reference checks here: the experts' raw MXFP4 copies would not fit at TP2
+        raw=False,
     )
     return model, len(kinds) + head
 
@@ -127,6 +136,12 @@ def main() -> int:
     ap.add_argument("--rows", default="2,4,8", help="comma-separated widths")
     ap.add_argument("--layers", type=int, default=12, help="launches of one kind")
     ap.add_argument("--pos", type=int, default=8447, help="the first row's position")
+    ap.add_argument(
+        "--verify-tokens",
+        type=int,
+        default=0,
+        help="rows per chain; pad the last chain",
+    )
     ap.add_argument("--kv", choices=("bf16", "fp8"), default="fp8")
     ap.add_argument("--reps", type=int, default=50, help="graph replays a trial")
     ap.add_argument("--trials", type=int, default=7)
@@ -137,6 +152,8 @@ def main() -> int:
         "--native-fp4", action="store_true", help="MXFP8 x MXFP4 MFMA (with --mxfp4)"
     )
     args = ap.parse_args()
+    if args.verify_tokens < 0:
+        ap.error("--verify-tokens must be nonnegative")
     rank, tp = int(os.environ["RANK"]), int(os.environ["WORLD_SIZE"])
     torch.cuda.set_device(int(os.environ["LOCAL_RANK"]))
     device = torch.device("cuda", torch.cuda.current_device())

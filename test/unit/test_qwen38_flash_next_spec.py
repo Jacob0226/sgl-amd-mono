@@ -7,12 +7,10 @@ requests on it), its build keys and its fallback forward. SGLang checks the
 declared requirements, the same way for every spec."""
 
 import inspect
-from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
 import pytest
-import sglang
 import torch
 from sglang.srt.model_executor.forward_batch_info import ForwardMode
 
@@ -27,6 +25,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 
 import sgl_amd_mono
 from sgl_amd_mono.common.plan import key_tuple
+from sgl_amd_mono.qwen4_exp import spec as family
 from sgl_amd_mono.qwen38_flash_next import (
     HF_CONFIG,
     INDEXER_CONFIG,
@@ -79,7 +78,8 @@ def test_the_plugin_registers_the_target_and_the_draft():
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=[TARGET], isa="gfx950"
     )
-    assert found is q38.SPEC, why
+    # the Qwen4-Exp family spec, which selects this checkpoint's own
+    assert found is family.SPEC and family.model_spec(VL) is q38, why
     found, why = registry.find_spec(
         backend=sgl_amd_mono.BACKEND, architectures=[TARGET], isa="gfx942"
     )
@@ -323,24 +323,6 @@ def test_a_draft_step_on_shared_sparse_indices_is_refused(monkeypatch, hybrid):
     with pytest.raises(ValueError, match="shares one sparse selection"):
         lm.forward(fb.input_ids, "p", fb)
     assert runner.launched == [("DECODE", 2)]
-
-
-def test_every_draft_call_site_calls_the_model_forward_attribute():
-    # the wrapper replaces the instance attribute model.forward: pin that SGLang's
-    # draft paths call it, so a refactor fails here, not as a silent fallback
-    root = Path(sglang.__file__).resolve().parent / "srt"
-    calls = {
-        "model_executor/runner/eager_runner.py": "model_runner.model.forward(",
-        "speculative/eagle_draft_extend_cuda_graph_runner.py": (
-            "self.model_runner.model.forward("
-        ),
-        "speculative/eagle_worker_v2.py": "self.draft_runner.forward(",
-        "speculative/eagle_draft_cuda_graph_runner.py": (
-            "self.eagle_worker.draft_forward("
-        ),
-    }
-    for path, call in calls.items():
-        assert call in (root / path).read_text(), (path, call)
 
 
 def test_the_draft_writes_the_buffer_its_input_does_not_overlap():

@@ -118,7 +118,7 @@ class TestMonokernelVerify(_Serving, CustomTestCase):
 
     SERVER_ARGS, PARALLEL = ARGS, 4
     RUNS = (
-        "monokernel minimax_m3_family_hip on gfx950 runs target_verify steps of batch "
+        "monokernel minimax_m31_ffn_hip on gfx950 runs target_verify steps of batch "
         "size [1, 2] x 8 tokens"
     )
 
@@ -128,7 +128,7 @@ class TestMonokernelDecode(_Serving, CustomTestCase):
 
     SERVER_ARGS, PARALLEL = DECODE_ARGS, 20
     RUNS = (
-        "monokernel minimax_m3_family_hip on gfx950 runs decode steps of batch size "
+        "monokernel minimax_m31_ffn_hip on gfx950 runs decode steps of batch size "
         f"{list(range(1, 17))}"
     )
 
@@ -183,6 +183,8 @@ class TestMonokernelCheck(CustomTestCase):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
         # rank 1 stalls at its first wait after 1000 launches (startup runs about 230); at
         # the deadline (watchdog / 2) all stop. --watchdog-timeout 120 still leaves startup's

@@ -235,9 +235,12 @@ class _Draft:
         self.epochs = epochs
         self.cos, self.sin = cos, sin
         self.max_position = max_position
-        # a draft extend's rows at most (whole requests), a draft decode step's
-        self.max_extend = max(w for k, w in ops if k == "index")
-        self.max_decode = max(w for k, w in ops if k == "shared")
+        # the draft extend widths built (whole requests; none if no routed extend
+        # fits the TP size's widths), and a draft decode step's rows at most
+        self.extend_widths = frozenset(w for k, w in ops if k == "index")
+        self.max_extend = max(self.extend_widths, default=0)
+        self.decode_widths = tuple(sorted(w for k, w in ops if k == "shared"))
+        self.max_decode = self.decode_widths[-1]
         self.extend_rows = _tokens_per_request(lm)
         self.rejection_sampling = bool(get_spec().speculative_use_rejection_sampling)
         self.check = os.environ.get("SGLANG_AMD_MONO_CHECK") == "1"
@@ -291,8 +294,12 @@ class _Draft:
         if R < 1:
             return None
         if mode.is_draft_extend_v2():
+            # at the next kernel width, if it is built: at TP2 (width 4 only) a
+            # 1-request extend of 2 draft tokens is 2 rows, and runs SGLang's path
             if n == R * self.extend_rows and n <= self.max_extend:
-                return "index", n
+                W = target._width(n)
+                if W in self.extend_widths:
+                    return "index", W
             return None
         if mode.is_decode() and n == R and n <= self.max_decode:
             # a draft decode that samples its proposal (under rejection sampling, a
@@ -300,7 +307,7 @@ class _Draft:
             info = fb.sampling_info
             if self.rejection_sampling and info is not None and not _all_greedy(info):
                 return None
-            return "shared", target._width(n)
+            return "shared", target._width(n, self.decode_widths)
         return None
 
     def _why_not(self, fb, kind: str) -> Optional[str]:
@@ -568,10 +575,22 @@ def _build(model, hf_config, ctx):
         )
     max_seq = -(-context_len // INDEX_KEYS_PER_TASK) * INDEX_KEYS_PER_TASK
     kv_fp8 = get_model().kv_cache_dtype == "fp8_e4m3"
-    extend_widths = sorted(ctx.widths)
+    allowed = target.tp_widths(p.tp_size)
+    cap = max(allowed)
+    # SGLang routes every multiple of the draft tokens. A TP size whose widths are
+    # the leading ones extends at any rows up to its cap; one whose widths are not
+    # (TP2 builds width 4 alone) extends at its widths only. The target's
+    # native_fp4 cap does not apply: the NextN layer's experts are not native_fp4
+    # (nextn below)
+    if allowed == tuple(w for w in target.WIDTHS if w <= cap):
+        extend_rows = [r for r in sorted(ctx.widths) if r <= cap]
+    else:
+        extend_rows = [w for w in sorted(ctx.widths) if w in allowed]
+    # as the target's verify steps: rows that are not a kernel width run at the next one
+    extend_widths = sorted({target._width(r) for r in extend_rows})
     # a draft decode step of 5 to 8 rows runs SGLang's path: the NextN shared launch
     # at 8 rows faulted in a kernel check (a process of several launches, not alone)
-    decode_widths = [w for w in target.WIDTHS if w <= 4]
+    decode_widths = [w for w in allowed if w <= 4]
     layer = target._Layer(layer_id, decoder, weights)
     shared_w = msgspec.structs.replace(weights, index=None)
     widths = sorted(set(extend_widths) | set(decode_widths))
@@ -644,7 +663,7 @@ def _build(model, hf_config, ctx):
         "to %d rows run the NextN launches, routed by the spec's wrapper of the "
         "draft's forward; each key logs 'runs the MTP draft step' at its first launch",
         SPEC.name,
-        extend_widths,
+        extend_rows or "no",
         max(decode_widths),
     )
     return draft
@@ -657,7 +676,7 @@ SPEC = MonoSpec(
             widths=target.ROWS, tp_sizes=target.TP_SIZES, resident_blocks=BLOCKS
         )
     },
-    features=frozenset({Feature.SPECULATIVE_DECODING}),
+    features=frozenset({Feature.SPECULATIVE_DECODING, Feature.KV_OFFLOAD}),
     # the launcher checks the target's requirements; the draft-step wrapper checks
     # a draft step's attention backend against these
     requires=Requirements(attention_backends=DRAFT_ATTENTION_BACKENDS),

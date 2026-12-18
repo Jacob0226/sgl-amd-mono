@@ -412,6 +412,8 @@ def _check_stall_stops(test, fault, extra_args, n_requests):
 
 
 class TestMonokernelFault(CustomTestCase):
+    expect_server_exit = True
+
     def test_a_stalled_rank_stops_the_server_without_tokens(self):
         # past the warmup (20 steps of a width)
         _check_stall_stops(self, "1:1:20", [], 2)

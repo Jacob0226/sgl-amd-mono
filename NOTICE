@@ -45,3 +45,8 @@ Portions are adapted from ROCm/aiter (https://github.com/ROCm/aiter): the GLM-5.
 decoder-layer kernel of ROCm/aiter#6173 (Copyright (c) 2025 FlyDSL Project
 Contributors). Each adapted file names its origin in its header. These portions
 are distributed under the Apache License 2.0.
+
+The Ergo layer, stages, layout and reference check are adapted from
+vllm-project/vllm at 2573ec592e42ee0999a422a3b504ed876be29a96,
+Copyright contributors to the vLLM project, under the Apache License 2.0.
+Each adapted file names the corresponding source path in its header.

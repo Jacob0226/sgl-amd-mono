@@ -7,12 +7,14 @@ the dense MLP's expert slices and the embedding and LM-head shards, and the laye
 check's top-k metric, cache poisoning, tail check and reported outputs.
 SGLang checks its declared requirements, the same way for every spec."""
 
+import contextlib
 import logging
 import math
 import sys
 from types import SimpleNamespace
 from unittest import mock
 
+import msgspec
 import pytest
 import torch
 import triton_interpreter
@@ -39,10 +41,17 @@ GLM53 = SimpleNamespace(
     architectures=["GlmMoeDsaForCausalLM"],
 )
 # the server arguments the spec reads before load: no speculative decoding
-CFG = SimpleNamespace(page_size=None, speculative_algorithm=None)
+NO_OFFLOAD = dict(
+    enable_lmcache=False,
+    enable_flexkv=False,
+    disaggregation_decode_enable_offload_kvcache=False,
+)
+CFG = SimpleNamespace(page_size=None, speculative_algorithm=None, **NO_OFFLOAD)
 # MTP: SGLang's GLM-5.3 default draft chain (NEXTN resolves to EAGLE)
 MTP = SimpleNamespace(
+    **NO_OFFLOAD,
     page_size=None,
+    tp_size=8,
     speculative_algorithm="EAGLE",
     speculative_eagle_topk=1,
     speculative_num_steps=3,
@@ -88,8 +97,17 @@ class _Lm:
         self.model, self.ran = SimpleNamespace(), []
         self.logits_processor = _Logits()
 
-    def forward(self, *args):
-        self.ran.append(args)
+    def forward(
+        self,
+        input_ids,
+        positions,
+        forward_batch,
+        input_embeds=None,
+        pp_proxy_tensors=None,
+    ):
+        self.ran.append(
+            (input_ids, positions, forward_batch, input_embeds, pp_proxy_tensors)
+        )
         return "the model's forward"
 
 
@@ -112,7 +130,281 @@ KINDS = ("embed", "dense", "index", "shared", "head")
 
 def test_a_step_runs_at_the_next_width():
     # a one-row launch never completes on gfx950: one row runs at width 2
-    assert [glm53._width(r) for r in glm53.ROWS] == [2, 2, 4, 4, 8, 8, 8, 8]
+    assert [glm53._width(r) for r in glm53.ROWS] == (
+        [2, 2, 4, 4] + [8] * 4 + [12] * 4 + [16] * 4
+    )
+
+
+def test_tp4_launches_take_12_rows_and_a_wider_step_runs_the_model_s_forward():
+    # TP4's 16 heads a rank: a 16-row launch outgrows the LDS
+    assert glm53.tp_widths(4) == (2, 4, 8, 12) and glm53.tp_widths(8) == glm53.WIDTHS
+    assert [glm53._width(r, glm53.tp_widths(4)) for r in range(1, 13)] == (
+        [2, 2, 4, 4] + [8] * 4 + [12] * 4
+    )
+    lm = _Lm()
+    runtimes = {(w, k): None for w in glm53.tp_widths(4) for k in KINDS}
+    built = _built(lm, {}, runtimes)
+    assert built.widths == (2, 4, 8, 12) and built.max_rows == 12
+    # 4 requests' MTP3 verify rows, and a decode step of 13 requests
+    for mode, requests, tokens in (("target_verify", 4, 4), ("decode", 13, 1)):
+        key = registry.ShapeKey(
+            forward_mode=mode, batch_size=requests, tokens_per_request=tokens
+        )
+        out = built.forward(registry.Plan(key=key), "ids", "positions", "batch")
+        assert out == "the model's forward"
+    assert len(lm.ran) == 2
+
+
+class _BuildWeights(msgspec.Struct, frozen=True):
+    """A layer's weights as the build reads them."""
+
+    shuffled: bool
+    dense: int
+    index: object
+    mxfp4: bool
+    w_r: object = None
+
+
+class _BuildRuntime:
+    def __init__(self, key, rank, group, device, epochs):
+        self.key = key
+
+    def set_deadline(self, s):
+        pass
+
+    def precompile(self):
+        pass
+
+
+# (TP size, checkpoint layout, draft tokens, built widths).
+SPEC_BUILDS = [
+    (8, "fp8", 0, [2, 4, 8, 12, 16]),
+    (4, "fp8", 0, [2, 4, 8, 12]),
+    (8, "native_fp4", 0, [2, 4, 8, 12]),
+    (4, "native_fp4", 0, [2, 4, 8, 12]),
+    (2, "fp8", 0, [4]),
+    (2, "native_fp4", 0, [4]),
+    (2, "a4w4", 0, [4]),
+    (2, "a4w4", 3, [4]),
+    (2, "fp8", 4, [4]),
+    (2, "native_fp4", 4, [4]),
+    (2, "mixed", 4, [4]),
+    (2, "fp8", 6, None),
+    (2, "native_fp4", 6, None),
+    (2, "a4w4", 4, [4, 8, 12]),
+    (2, "a4w4", 6, [8, 12]),
+    (4, "a4w4", 4, [4, 8, 12]),
+    (8, "a4w4", 4, [4, 8, 12, 16]),
+]
+
+
+@pytest.mark.parametrize(
+    "tp, quant, tokens, widths",
+    SPEC_BUILDS,
+    ids=[f"tp{t}-{q}-mtp{n}" for t, q, n, _ in SPEC_BUILDS],
+)
+def test_the_build_launches_only_the_widths_of_its_tp_size_and_experts(
+    tp, quant, tokens, widths
+):
+    from sgl_amd_mono.glm53.gfx950 import runner, weights
+
+    # GLM-5.2: MXFP4 experts next to bf16 dense MLPs (copied as block FP8)
+    native_fp4 = quant == "native_fp4"
+    config = SimpleNamespace(num_hidden_layers=5)
+    model = _Lm()
+    model.model.layers = [
+        SimpleNamespace(input_layernorm=SimpleNamespace(weight=torch.zeros(1)))
+    ] * 5
+
+    def layer_weights(layer, i, tp, copies):
+        return _BuildWeights(
+            shuffled=True,
+            dense=4 if i < 3 else 0,
+            index="ix" if i < 4 else None,
+            mxfp4=(
+                quant == "a4w4"
+                or (quant == "mixed" and i < 4)
+                or (native_fp4 and i >= 3)
+            ),
+        )
+
+    vocab_rows = 154880 // tp
+    built_keys = []
+    routed = tuple(r for r in glm53.ROWS if r % (tokens or 1) == 0)
+    ctx = SimpleNamespace(widths=routed, deadline_s=60.0, copies={})
+    with contextlib.ExitStack() as stack:
+        for p in (
+            mock.patch(
+                "sglang.srt.runtime_context.get_parallel",
+                return_value=SimpleNamespace(
+                    tp_size=tp, tp_rank=0, tp_group=SimpleNamespace(cpu_group=None)
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_model",
+                return_value=SimpleNamespace(kv_cache_dtype="auto"),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_spec",
+                return_value=SimpleNamespace(
+                    speculative_algorithm="EAGLE" if tokens else None,
+                    speculative_num_draft_tokens=tokens,
+                ),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.process_model_config",
+                return_value=SimpleNamespace(context_len=202752),
+            ),
+            mock.patch(
+                "sglang.srt.runtime_context.get_device",
+                return_value=SimpleNamespace(watchdog_timeout=1200),
+            ),
+            mock.patch.object(weights, "layer_weights", layer_weights),
+            mock.patch.object(
+                weights, "rope_tables", lambda *a: (torch.zeros(202752, 1),) * 2
+            ),
+            mock.patch.object(
+                weights, "embedding", lambda *a: torch.zeros(vocab_rows, 1)
+            ),
+            mock.patch.object(
+                weights,
+                "head_weights",
+                lambda *a: SimpleNamespace(w_head=torch.zeros(vocab_rows, 1)),
+            ),
+            mock.patch.object(runner, "Glm53Runtime", _BuildRuntime),
+            mock.patch.object(
+                runner, "Glm53LayerOp", lambda rt, w, n: built_keys.append(rt.key)
+            ),
+            mock.patch.object(runner, "Glm53HeadOp", lambda rt, w: None),
+        ):
+            stack.enter_context(p)
+        if widths is None:
+            with pytest.raises(ValueError, match="TP2 MTP6 needs A4W4"):
+                glm53._build(model, config, ctx)
+            assert not built_keys
+            return
+        built = glm53._build(model, config, ctx)
+    assert list(built.widths) == widths and built.max_rows == widths[-1]
+    assert sorted({k.rows for k in built_keys}) == widths
+    if quant == "a4w4":
+        assert all(k.mxfp4 for k in built_keys)
+    # only the MoE launches take MXFP4 experts on MXFP8 rows
+    moe = [k for k in built_keys if not k.dense]
+    assert moe and all(k.native_fp4 == native_fp4 for k in moe)
+    assert not any(k.native_fp4 for k in built_keys if k.dense)
+    # a routed step past the built widths runs the model's forward
+    for r in routed:
+        if r <= built.max_rows:
+            continue
+        key = registry.ShapeKey(
+            forward_mode="target_verify" if tokens else "decode",
+            batch_size=r // (tokens or 1),
+            tokens_per_request=tokens or 1,
+        )
+        assert built.forward(registry.Plan(key=key), "ids", "pos", "batch") == (
+            "the model's forward"
+        )
+
+
+def test_tp2_runs_steps_of_up_to_four_rows_at_width_four():
+    # Ordinary TP2 decode builds width 4 only (its 2-row indexer launch faults).
+    assert glm53.tp_widths(2) == (4,)
+    assert glm53.tp_widths(4) == (2, 4, 8, 12)
+    assert glm53.tp_widths(8) == glm53.WIDTHS
+    assert [glm53._width(r, glm53.tp_widths(2)) for r in (1, 2, 3, 4)] == [4] * 4
+
+
+@pytest.mark.parametrize(
+    "tokens, rows, builds",
+    [(4, [4, 8, 12, 16], [4, 8, 12]), (6, [6, 12], [8, 12])],
+)
+def test_tp2_a4w4_routes_mtp_target_verification(tokens, rows, builds):
+    widths = glm53.tp_widths(2, a4w4=True, draft_tokens=tokens)
+    verify_rows = [r for r in glm53.SPEC.devices["gfx950"].widths if r % tokens == 0]
+    assert verify_rows == rows
+    assert [glm53._width(r, widths) for r in verify_rows if r <= max(widths)] == builds
+    assert glm53.tp_widths(2, a4w4=True) == (4,)
+    assert glm53.tp_widths(2, draft_tokens=4) == (4,)
+    assert glm53.tp_widths(2, a4w4=True, draft_tokens=12) == (4,)
+    assert glm53.tp_widths(2, draft_tokens=6) == (4,)
+    assert glm53.tp_widths(4, a4w4=True, draft_tokens=6) == (2, 4, 8, 12)
+    assert glm53.tp_widths(8, a4w4=True, draft_tokens=6) == glm53.WIDTHS
+
+
+@pytest.mark.parametrize(
+    "tokens, widths, covered", [(4, (4, 8, 12), 3), (6, (8, 12), 2)]
+)
+def test_tp2_wide_verify_and_fallback_through_sglangs_keyword_forward(
+    tokens, widths, covered
+):
+    from sglang.srt.model_executor.forward_batch_info import ForwardMode
+
+    try:
+        from sglang.srt.kernel_plugins.amd import binding as runtime
+    except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
+        from sglang.srt.monokernels import runtime
+
+    lm = _Lm()
+    built = _built(lm, {}, {(w, k): None for w in widths for k in KINDS})
+    lm.logits_processor = mock.Mock(return_value="monokernel forward")
+    lm.lm_head = None
+    served = frozenset(
+        registry.ShapeKey("target_verify", r // tokens, tokens)
+        for r in glm53.ROWS
+        if r % tokens == 0
+    )
+    layer_boundary = SimpleNamespace(
+        get_attn_tp_context=lambda: SimpleNamespace(
+            maybe_input_scattered=lambda fb: contextlib.nullcontext()
+        )
+    )
+    with (
+        mock.patch.dict(
+            sys.modules, {"sglang.srt.layers.layer_boundary": layer_boundary}
+        ),
+        mock.patch.object(runtime, "attention_backends", return_value=("dsa", "dsa")),
+        mock.patch.object(
+            runtime,
+            "get_attn_backend",
+            return_value=SimpleNamespace(decode_attention_backend_str="dsa"),
+        ),
+        mock.patch.object(built, "_backbone", return_value=(None, None)) as backbone,
+    ):
+        runtime._install_forward(model=lm, built=built, served=served, spec=glm53.SPEC)
+        for requests in range(1, covered + 2):
+            ids = torch.arange(requests * tokens)
+            fb = SimpleNamespace(
+                forward_mode=ForwardMode.TARGET_VERIFY,
+                batch_size=requests,
+                input_ids=ids,
+            )
+            out = lm.forward(input_ids=ids, positions=None, forward_batch=fb)
+            assert out == (
+                "monokernel forward" if requests <= covered else "the model's forward"
+            )
+
+    assert [c.args[0].key.rows for c in backbone.call_args_list] == [
+        r * tokens for r in range(1, covered + 1)
+    ]
+    assert len(lm.ran) == 1 and lm.ran[0][2] is fb
+    # MTP4's above-cap graph is known to the registry and falls back inside the
+    # built forward; MTP6's is above the registry and bypasses the built forward.
+    assert (runtime.shape_key(fb) in served) == (tokens == 4)
+
+
+@pytest.mark.parametrize(
+    "R, tokens", [(5, 1), (8, 1), (2, 4)], ids=["5 decode", "8 decode", "2x4 verify"]
+)
+def test_a_step_past_the_built_widths_runs_the_model_s_forward(R, tokens):
+    # a width-4 build (TP2): SGLang still routes up to 16 rows, and a wider step runs
+    # SGLang's forward
+    lm = _Lm()
+    built = _built(lm, {}, {(4, k): None for k in KINDS})
+    assert built.widths == (4,) and built.max_rows == 4
+    mode = "decode" if tokens == 1 else "target_verify"
+    key = registry.ShapeKey(forward_mode=mode, batch_size=R, tokens_per_request=tokens)
+    out = built.forward(registry.Plan(key=key), "ids", "positions", "batch")
+    assert out == "the model's forward" and len(lm.ran) == 1
 
 
 def test_a_step_from_embeddings_runs_the_model_s_forward():
@@ -135,8 +427,8 @@ def test_the_logits_processor_returns_the_tail_s_logits_on_a_routed_step():
     assert torch.equal(lp._get_logits(h, None, None), torch.arange(6.0).view(3, 2))
 
 
-def _step_rows(key, positions, slots, seq_lens, context_len=202752):
-    """``_Built._step`` on CPU for a 4-row step (its step tables under Triton's
+def _step_rows(key, positions, slots, seq_lens, context_len=202752, width=4):
+    """``_Built._step`` on CPU (its step tables under Triton's
     interpreter): each row's position and its keys (indptr). ``seq_lens`` is what
     SGLang passes: one length per request."""
     return triton_interpreter.run(
@@ -149,12 +441,14 @@ def _step_rows(key, positions, slots, seq_lens, context_len=202752):
         slots,
         seq_lens,
         context_len,
+        width,
     )
 
 
-def _interpreted_step_rows(mode, bs, tokens, positions, slots, seq_lens, context_len):
+def _interpreted_step_rows(
+    mode, bs, tokens, positions, slots, seq_lens, context_len, W
+):
     key = registry.ShapeKey(forward_mode=mode, batch_size=bs, tokens_per_request=tokens)
-    W = 4
     runtimes = {(W, k): None for k in KINDS}
     built = _built(_Lm(), {3: None}, runtimes, context_len=context_len)
     batch = SimpleNamespace(
@@ -213,6 +507,22 @@ def test_verify_lookahead_past_the_context_stays_in_the_tables():
 
 
 @pytest.mark.parametrize(
+    "width, chains, tokens", [(8, 1, 6), (12, 1, 6), (12, 2, 6), (8, 2, 4), (12, 3, 4)]
+)
+def test_step_tables_for_wide_token_chains(width, chains, tokens):
+    key = registry.ShapeKey(
+        forward_mode="target_verify", batch_size=chains, tokens_per_request=tokens
+    )
+    starts = [61, 4095, 147][:chains]
+    positions = [p + i for p in starts for i in range(tokens)]
+    slots = list(range(100, 100 + len(positions) - 1)) + [0]
+    padded_positions, indptr = _step_rows(key, positions, slots, starts, width=width)
+    counts = [min(p + 1, 2048) for p in positions[:-1]] + [0] * (width - len(slots) + 1)
+    assert padded_positions == positions + [0] * (width - len(slots))
+    assert indptr == [sum(counts[:i]) for i in range(width + 1)]
+
+
+@pytest.mark.parametrize(
     "dtype, row, bound",
     [
         # SGLang's HIP DSA E4M3 cache: 576 values a row, no block scales
@@ -259,6 +569,24 @@ def test_mtp_runs_one_draft_chain(changes, refused):
     assert all("one draft chain" in r for r in reasons)
 
 
+@pytest.mark.parametrize(
+    "tokens, refused",
+    [(2, False), (3, False), (4, False), (5, True), (6, False), (8, True), (12, True)],
+)
+def test_tp2_mtp_admits_only_the_supported_chain_lengths(tokens, refused):
+    cfg = SimpleNamespace(
+        **{
+            **vars(MTP),
+            "tp_size": 2,
+            "speculative_num_steps": tokens - 1,
+            "speculative_num_draft_tokens": tokens,
+        }
+    )
+    reasons = glm53._config_disable_reasons(cfg, GLM53)
+    assert len(reasons) == int(refused)
+    assert all("TP2 MTP" in r for r in reasons)
+
+
 def test_the_layer_check_counts_the_own_chain_keys_a_row_drops():
     # row 0 drops SGLang's 11 and its own slot 100; row 1 drops SGLang's 21 for row
     # 0's slot 100, which is no drop of its own chain; row 2 is a pad row
@@ -287,6 +615,22 @@ def test_the_layer_check_poisons_only_this_steps_index_scales():
     # the FP8 values stay, so only the scale of a key read from the cache changes
     values = slice(0, check.INDEX_VALUE_BYTES)
     assert torch.equal(pages[:, values], before[:, values])
+
+
+@pytest.mark.parametrize(
+    "offload, refused",
+    [
+        (None, False),
+        ("enable_lmcache", True),
+        ("enable_flexkv", True),
+        ("disaggregation_decode_enable_offload_kvcache", True),
+    ],
+)
+def test_hicache_is_the_kv_offload_served(offload, refused):
+    assert registry.Feature.KV_OFFLOAD in glm53.SPEC.features
+    cfg = SimpleNamespace(**{**vars(MTP), **({offload: True} if offload else {})})
+    reasons = glm53._config_disable_reasons(cfg, GLM53)
+    assert reasons == (["KV offload other than HiCache"] if refused else [])
 
 
 def test_config_reasons_name_each_mismatch():
@@ -811,6 +1155,37 @@ def test_the_dense_check_reads_the_launch_s_o_proj_partials():
         # (epoch x 3 + layer) & 1 picks slot 0 for (4, 0) and (5, 1), slot 1 for (4, 1)
         want = parts.view(torch.bfloat16).float().view(tp, width, HIDDEN)[:, :S].sum(0)
         assert torch.equal(got, want), (epoch, layer)
+
+
+def test_the_dense_check_reads_owner_rank_partials_on_long_rows(monkeypatch):
+    # above 4 rows at TP8 only tile t's owner rank t % 8 holds the tile's partials;
+    # the other ranks' regions hold the owner's result (NaN here)
+    import sglang.srt.distributed.communication_op as comm
+
+    from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+    from sgl_amd_mono.glm53.gfx950.tiles import ROW_TILE
+
+    tp, width, S = 8, 8, 5
+    monkeypatch.setattr(comm, "tensor_model_parallel_all_reduce", lambda t: t)
+    parts = torch.randn(tp, width, HIDDEN).bfloat16()
+    owner = torch.arange(HIDDEN) // ROW_TILE % tp
+    total = torch.zeros(S, HIDDEN)
+    for rank in range(tp):
+        held = torch.where(owner == rank, parts, float("nan")).view(torch.int32)
+        slot = torch.stack([held.view(-1), torch.full_like(held.view(-1), 7)], 1)
+        rt = SimpleNamespace(
+            epoch=torch.tensor([0]),
+            key=SimpleNamespace(tp=tp, launches_per_step=1),
+            width=width,
+            rank=rank,
+            sy={"attn": 0, "_part_stride": slot.numel() * 4},
+            peer=SimpleNamespace(bytes=slot.view(torch.uint8).view(-1)),
+        )
+        total += check.launch_o_proj(SimpleNamespace(rt=rt, layer=0), S)
+    want = torch.zeros(S, HIDDEN)
+    for part in parts[:, :S].float():
+        want += part
+    assert torch.equal(total, want)
 
 
 def test_the_tail_check_catches_a_wrong_final_norm(monkeypatch, caplog):

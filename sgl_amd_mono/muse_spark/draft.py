@@ -391,26 +391,7 @@ class DraftRunner:
         rows = int(x.shape[0])
         bucket = DFC.fc_bucket(rows)
         out = torch.empty((rows, DFC.H), dtype=torch.bfloat16, device=x.device)
-        cs = self._fc_cs.get(bucket)
-        if cs is not None:
-            cs(
-                (
-                    _ptr(x),
-                    _ptr(ws),
-                    _ptr(w_norm),
-                    _ptr(out),
-                    _ptr(self.fc_scratch),
-                    self.fc_peers.local,
-                    _ptr(self.fc_peers.addresses),
-                    rows,
-                    self.rank,
-                    _ptr(self.fc_epoch),
-                    stream,
-                )
-            )
-            return out
-        kern = self.fc_kernel(bucket)
-        kern(
+        args = (
             _ptr(x),
             _ptr(ws),
             _ptr(w_norm),
@@ -421,11 +402,17 @@ class DraftRunner:
             rows,
             self.rank,
             _ptr(self.fc_epoch),
-            stream=stream,
+            stream,
         )
-        cache = getattr(kern, "_call_state_cache", None)
-        if cache:
-            self._fc_cs[bucket] = next(iter(cache.values()))
+        cs = self._fc_cs.get(bucket)
+        if cs is None:
+            # Compile once per bucket (this call also launches); later calls use the
+            # compiled function positionally, so FlyDSL >= 0.5 does not re-trace per step.
+            import flydsl.compiler as flyc
+
+            self._fc_cs[bucket] = flyc.compile(self.fc_kernel(bucket), *args)
+        else:
+            cs(*args)
         return out
 
     def precompile(self, rows: int) -> None:

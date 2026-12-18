@@ -38,12 +38,18 @@ PINNED = {
         "de1b4a8b58f8678a",
         "_Built._backbone",
     ),
+    # SGLang #54827 and #57134 changed only the DWDP hooks (on_attn_end, then the
+    # _kda_dwdp -> _dense_dwdp rename); _Built._layer does not reproduce them
+    # SGLang #54663: only the DWDP hooks again (shared-expert DWDP on pure-TP prefill)
     ("KimiK3DecoderLayer", "forward"): (
-        "373da46f0dd3bf07",
+        "e35e8f7cc99c5b6a",
         "_Built._layer",
     ),
+    # SGLang #56850 changed only the sequence-parallel gather, which decode and
+    # verify never run
+    # SGLang #54663: an after_gather DWDP hook, None unless DWDP is on
     ("KimiK3DecoderLayer", "_run_self_attn"): (
-        "c84f01330a176ef9",
+        "b1a68fb6aa0e511f",
         "_Built._pre_o_proj",
     ),
     # what _run_self_attn runs outside a sequence-parallel prefill

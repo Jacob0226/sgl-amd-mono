@@ -31,6 +31,7 @@ from typing import Optional
 import torch
 
 from sgl_amd_mono.common import guard
+from sgl_amd_mono.common.peer import PeerBuffer
 
 from . import layout as LY
 from . import packing
@@ -288,7 +289,10 @@ class VerifyRunner(_Base):
             LY.scratch_layout(4 + 2, r * self.L, r)[1]
             for r in range(1, self.max_reqs + 1)
         )
-        self.scratch = torch.zeros(nbytes // 4, dtype=torch.int32, device=device)
+        # the hand-off mailboxes, uncached (a zeroed one-rank peer buffer): a consumer
+        # reads a line at its home memory, not through the producer XCD's L2
+        self._scratch = PeerBuffer(nbytes, None, 0, 1, device)
+        self.scratch = self._scratch.bytes.view(torch.int32)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.h_bufs = [torch.empty(S, HC_DIM, **bf16) for _ in range(2)]
         self.ssq_bufs = [
@@ -487,13 +491,20 @@ class VerifyRunner(_Base):
         frow[LY.P_HCA_UP] = self.final["up"].data_ptr()
         frow[LY.P_HCA_INJ] = last["hca"]["inj"].data_ptr()  # its combine gate is unused
         iconv = issm_row = ple_ist_row = ssm_bf16 = None
+        rp_layer = max(i for i, k in enumerate(self.kinds) if k == "qsa")
         tables = []
         for li, (_, layer_ids) in enumerate(self.plans):
             rows = []
             for layer_id in layer_ids:
                 t = self.layers[layer_id]
                 if self.kinds[layer_id] == "qsa":
-                    rows.append(packing.qsa_ptr_row(t, *_qsa_buffers(kvp, layer_id)))
+                    rows.append(
+                        packing.qsa_ptr_row(
+                            t,
+                            *_qsa_buffers(kvp, layer_id),
+                            rp_store=layer_id == rp_layer,
+                        )
+                    )
                     continue
                 cache = gdn_cache(kvp, layer_id)
                 conv, ssm = cache.conv[0], cache.temporal
@@ -589,7 +600,10 @@ class DraftRunner(_Base):
             for r in range(1, self.max_reqs + 1)
             for t in (1, self.L_ext)
         )
-        self.scratch = torch.zeros(nbytes // 4, dtype=torch.int32, device=device)
+        # the hand-off mailboxes, uncached (a zeroed one-rank peer buffer): a consumer
+        # reads a line at its home memory, not through the producer XCD's L2
+        self._scratch = PeerBuffer(nbytes, None, 0, 1, device)
+        self.scratch = self._scratch.bytes.view(torch.int32)
         bf16 = dict(dtype=torch.bfloat16, device=device)
         self.x_buf = torch.empty(S, HIDDEN, **bf16)
         # draft step i + 1 reads step i's output: a step writes the buffer its

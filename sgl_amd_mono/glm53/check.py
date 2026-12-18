@@ -486,8 +486,16 @@ def _pairs_raw_f32(runtime, name: str, n: int) -> torch.Tensor:
 def launch_o_proj(op, S: int) -> torch.Tensor:
     """A launch's o_proj output, f32 [S, HIDDEN]: every rank's bf16 partial in its
     symmetric buffer (the slot of this launch's parity), summed in rank order as the
-    launch sums them. Read before the step advances."""
+    launch sums them. Through owner ranks only a 32-column tile's owner holds its
+    partials: each rank sums the tiles it owns and the TP group adds them up. Read
+    before the step advances."""
+    from sglang.srt.distributed.communication_op import (
+        tensor_model_parallel_all_reduce,
+    )
+
     from sgl_amd_mono.glm53.gfx950.config import HIDDEN
+    from sgl_amd_mono.glm53.gfx950.layout import peer_two_shot
+    from sgl_amd_mono.glm53.gfx950.tiles import ROW_TILE
 
     rt = op.rt
     slot = (int(rt.epoch[0]) * rt.key.launches_per_step + op.layer) & 1
@@ -498,6 +506,10 @@ def launch_o_proj(op, S: int) -> torch.Tensor:
     total = torch.zeros(S, HIDDEN, device=parts.device)
     for part in parts[:, :S].float():
         total += part
+    if peer_two_shot(rt.width, rt.key.tp):
+        tile = torch.arange(HIDDEN, device=total.device) // ROW_TILE
+        total = torch.where(tile % rt.key.tp == rt.rank, total, 0.0)
+        total = tensor_model_parallel_all_reduce(total.contiguous())
     return total
 
 

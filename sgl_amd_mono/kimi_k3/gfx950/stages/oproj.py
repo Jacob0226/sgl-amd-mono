@@ -30,7 +30,7 @@ from flydsl.expr import const_expr, gpu, range_constexpr
 from flydsl.expr.typing import Int32, Int64, T
 
 from sgl_amd_mono.common.ops import (
-    CM_NT,
+    bf2_f32,
     bf16_pair,
     bf16_round,
     ld_i32,
@@ -51,6 +51,7 @@ from sgl_amd_mono.common.plan import (
 )
 from sgl_amd_mono.common.sync import (
     Mailbox,
+    poll_sent,
     preg,
     put_sent,
     rearm_sent,
@@ -137,16 +138,26 @@ def o_loads(c, rg):
     32 of its row's elements a chunk, 8 at k = 8 g + 32 q, q < 4 (``stage_o``
     reads the same k from LDS). bf16: 4 x 16 B of the row; FP8: 4 x 8 B."""
     lane, wave = c["lane"], c["wave"]
+    # a wave's second chunk is past K on waves 4 .. 7 (``stage_o`` zeroes its
+    # product): with ``o_dead`` zero-range loads there, no memory request
+    dead = c.get("o_dead", False)
+    nbs = [None, None]
+    if const_expr(dead):
+        live1 = uniform(wave) + WAVES < OKCH
+        nbs[1] = live1.select(fx.Int64(0xFFFFFFFF), fx.Int64(0))
     if c["ofmt"] != O_BF16:
-        chunks = (fx.min(wave + WAVES * i, OKCH - 1) for i in range(2))
-        return wfmt.fp8_loads(
-            w=c["args"]["w_o"], fmt=c["ofmt"], lane=lane, rg=rg, chunks=chunks, k=OK
-        )
-    r_w = rsrc(c["args"]["w_o"])
+        return [
+            wfmt.fp8_loads(
+                w=c["args"]["w_o"], fmt=c["ofmt"], lane=lane, rg=rg, k=OK,
+                chunks=[fx.min(wave + WAVES * i, OKCH - 1)], nbytes=nbs[i],
+            )[0]
+            for i in range(2)
+        ]  # fmt: skip
     row = rg * ROWS + lane % ROWS
     g = lane // ROWS
     out = []
     for i in range(2):
+        r_w = rsrc(c["args"]["w_o"], nbs[i])
         ch = fx.min(wave + WAVES * i, OKCH - 1)
         base = (row * OK + ch * 128 + g * 8) // 2
         out.append(
@@ -157,7 +168,7 @@ def o_loads(c, rg):
                         base + 16 * q,
                         vec_width=4,
                         dtype=T.i32,
-                        cache_modifier=CM_NT,
+                        cache_modifier=0,
                     )
                 )
                 for q in range(4)
@@ -178,17 +189,61 @@ def o_scaled(c, row, v0, v1):
     return v0 * sc[0], v1 * sc[1]
 
 
+def core_issue(c):
+    """``load_core``'s loads, issued: a caller puts loads of its own between
+    them and ``core_store`` (a wave's loads are served in issue order)."""
+    s, tid = c["S"], c["tid"]
+    words = s * OK // 8
+    return [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(c["args"]["core"]),
+                fx.min(tid + THREADS * i, words - 1) * 4,
+                vec_width=4,
+                dtype=T.i32,
+            )
+        )
+        for i in range((words + THREADS - 1) // THREADS)
+    ]
+
+
+@flyc.jit
+def core_store(c, vs):
+    """``core_issue``'s words -> LDS, rows padded (``load_core``'s)."""
+    s, tid = c["S"], c["tid"]
+    words = s * OK // 8
+    row = OK + LDS_PAD
+    for i in range_constexpr(len(vs)):
+        e = fx.min(tid + THREADS * i, words - 1)
+        t = e // (OK // 8)
+        k = e % (OK // 8) * 8
+        if tid + THREADS * i < words:
+            fx.ptr_store(vs[i], c["xl"] + (t * row + k) // 2)
+    gpu.barrier()
+
+
 @flyc.jit
 def load_core(c):
     """The core rows (S x 1536 bf16) -> LDS, rows padded."""
     s, tid = c["S"], c["tid"]
     words = s * OK // 8
     row = OK + LDS_PAD
-    for i in range_constexpr((words + THREADS - 1) // THREADS):
-        e = fx.min(tid + THREADS * i, words - 1)
-        v = fx.Vector(
-            bo.buffer_load(rsrc(c["args"]["core"]), e * 4, vec_width=4, dtype=T.i32)
+    rounds = (words + THREADS - 1) // THREADS
+    # every round's load before any LDS store, so none waits for an earlier one
+    vs = [
+        fx.Vector(
+            bo.buffer_load(
+                rsrc(c["args"]["core"]),
+                fx.min(tid + THREADS * i, words - 1) * 4,
+                vec_width=4,
+                dtype=T.i32,
+            )
         )
+        for i in range(rounds)
+    ]
+    for i in range_constexpr(rounds):
+        e = fx.min(tid + THREADS * i, words - 1)
+        v = vs[i]
         t = e // (OK // 8)
         k = e % (OK // 8) * 8
         if tid + THREADS * i < words:
@@ -273,6 +328,36 @@ def stage_reduce(c, task):
         fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
         fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
     gpu.barrier()
+
+
+@flyc.jit
+def stage_reduce_half(c, task):
+    """``stage_reduce`` (sentinel form) on the first half of the CTA, two
+    (token, column pair) items a thread, the same sums in rank order -> delta
+    in LDS; the other half's threads skip it (the caller's barrier follows)."""
+    s, tid = c["S"], c["tid"]
+    half = THREADS // 2
+    n = s * (COLS // 2)
+    if tid < half:
+        items = [tid + half * r for r in range((n + half - 1) // half)]
+        tcs = [sent_item(fx.min(k, n - 1), s) for k in items]
+        idx = []
+        for t, cp in tcs:
+            col = task * COLS + 2 * cp
+            idx += [sent_ix(src, col, t, s, HIDDEN) for src in range(TP)]
+        lives = []
+        for k in items:
+            lives += [k < n] * TP
+        ws = poll_sent(c["ars_own"], idx, lives, rearm=False)
+        for r in range_constexpr(len(items)):
+            t, cp = tcs[r]
+            lo, hi = bf2_f32(ws[r * TP])
+            for src in range_constexpr(1, TP):
+                l2, h2 = bf2_f32(ws[r * TP + src])
+                lo, hi = lo + l2, hi + h2
+            if items[r] < n:
+                fx.ptr_store(bf16_round(lo), c["delta_lds"] + (t * COLS + 2 * cp))
+                fx.ptr_store(bf16_round(hi), c["delta_lds"] + (t * COLS + 2 * cp + 1))
 
 
 @flyc.jit

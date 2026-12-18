@@ -26,15 +26,48 @@ ARGS = [
     "--reasoning-parser",
     "glm45",
 ]
-# SGLang's MTP default for GLM-5.3: one draft chain of 3 tokens, 4 verify rows a
-# request
-MTP = [
-    "--speculative-algorithm",
-    "EAGLE",
-    "--speculative-num-steps",
-    "3",
-    "--speculative-eagle-topk",
-    "1",
-    "--speculative-num-draft-tokens",
-    "4",
+
+
+def mtp(draft_tokens):
+    return [
+        "--speculative-algorithm",
+        "EAGLE",
+        "--speculative-num-steps",
+        str(draft_tokens - 1),
+        "--speculative-eagle-topk",
+        "1",
+        "--speculative-num-draft-tokens",
+        str(draft_tokens),
+    ]
+
+
+# SGLang's default is 3 proposal steps and 4 verify rows per request.
+MTP = mtp(4)
+MTP6 = mtp(6)
+
+# GLM-5.3 (MXFP4) at TP2, the only checkpoint that fits on two GPUs: the
+# speed config (FP8 KV, Triton DSA). MTP4 verifies up to three requests and MTP6
+# up to two on the kernels; larger batches run SGLang's forward. Prompts past 116,508
+# tokens in one 131072-token chunk also need ROCm/aiter#7952 (its RoPE +
+# KV-cache kernel's int32 offsets).
+TP2_ARGS = [
+    "--trust-remote-code",
+    "--tp-size",
+    "2",
+    "--mem-fraction-static",
+    "0.80",
+    "--max-running-requests",
+    "8",
+    "--cuda-graph-max-bs-decode",
+    "8",
+    "--chunked-prefill-size",
+    "131072",
+    "--kv-cache-dtype",
+    "fp8_e4m3",
+    "--dsa-prefill-backend",
+    "triton",
+    "--dsa-decode-backend",
+    "triton",
+    "--reasoning-parser",
+    "glm45",
 ]

@@ -69,11 +69,28 @@ class _Lm(torch.nn.Module):
         return "its own logits"
 
 
-def _draft(lm, rejection_sampling=False, max_extend=8, max_decode=4):
-    ops = {("index", w): None for w in (4, 8) if w <= max_extend}
-    ops.update({("shared", w): None for w in (2, 4, 8) if w <= max_decode})
+def _draft(
+    lm,
+    rejection_sampling=False,
+    max_extend=8,
+    max_decode=4,
+    extend=None,
+    decode=None,
+    draft_tokens=None,
+):
+    if extend is None:
+        extend = [w for w in (4, 8) if w <= max_extend]
+    if decode is None:
+        decode = [w for w in (2, 4, 8) if w <= max_decode]
+    ops = {("index", w): None for w in extend}
+    ops.update({("shared", w): None for w in decode})
+    tokens = draft_tokens or SPEC_ARGS.speculative_num_draft_tokens
     args = SimpleNamespace(
-        **{**vars(SPEC_ARGS), "speculative_use_rejection_sampling": rejection_sampling}
+        **{
+            **vars(SPEC_ARGS),
+            "speculative_use_rejection_sampling": rejection_sampling,
+            "speculative_num_draft_tokens": tokens,
+        }
     )
     with mock.patch("sglang.srt.runtime_context.get_spec", return_value=args):
         return mtp._Draft(lm, None, ops, {}, {}, torch.zeros(1), torch.zeros(1), 9999)
@@ -177,6 +194,42 @@ def test_tp4_launches_up_to_four_rows():
     fb = _step("DECODE", 4, 4)
     assert lm.forward(fb.input_ids, "p", fb) == ("launched", ("shared", 4))
     assert launched == [("DECODE", 4)]
+
+
+def test_a_draft_extend_between_kernel_widths_launches_at_the_next_width():
+    # EAGLE 5-1-6 extends 6 rows a request; only the kernel widths have launches
+    lm, _, launched = _wrapped(draft_tokens=6)
+    fb = _step("DRAFT_EXTEND_V2", 1, 6)
+    assert lm.forward(fb.input_ids, "p", fb) == ("launched", ("index", 8))
+    assert launched == [("DRAFT_EXTEND_V2", 1)]
+    fb = _step("DRAFT_EXTEND_V2", 2, 12)
+    assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+
+
+def test_tp2_runs_a_draft_extend_only_at_a_built_width():
+    # TP2 builds width 4 only. With 2 draft tokens SGLang routes draft extends of 2,
+    # 4, 6 and 8 rows: a 1-request extend (2 rows) has no launch, and runs SGLang's
+    # forward instead of looking up ("index", 2)
+    lm, _, launched = _wrapped(extend=[4], decode=[4], draft_tokens=2)
+    fb = _step("DRAFT_EXTEND_V2", 1, 2)
+    assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+    fb = _step("DRAFT_EXTEND_V2", 2, 4)
+    assert lm.forward(fb.input_ids, "p", fb) == ("launched", ("index", 4))
+    assert launched == [("DRAFT_EXTEND_V2", 2)]
+
+
+def test_a_draft_with_no_extend_launch_runs_its_decode_steps():
+    # TP2 with 3 draft tokens: the routed extends (3 and 6 rows) fit no TP2 width, so
+    # no NextN indexer launch is built; extends run SGLang's forward, and the draft
+    # decode steps still launch
+    lm, draft, launched = _wrapped(extend=[], decode=[4], draft_tokens=3)
+    assert draft.extend_widths == frozenset() and draft.max_extend == 0
+    for R, rows in ((1, 3), (2, 6)):
+        fb = _step("DRAFT_EXTEND_V2", R, rows)
+        assert lm.forward(fb.input_ids, "p", fb) == "the model's forward"
+    fb = _step("DECODE", 2, 2)
+    assert lm.forward(fb.input_ids, "p", fb) == ("launched", ("shared", 4))
+    assert launched == [("DECODE", 2)]
 
 
 @pytest.mark.parametrize("facts", [True, False], ids=["facts", "is_all_greedy"])
@@ -350,7 +403,7 @@ GLM53 = SimpleNamespace(index_topk=TOPK, index_share_for_mtp_iteration=True)
             "a seed of 2049 keys",
         ),
         (SPEC_ARGS, GLM53, _nextn_model(fused=False), 8, "fused DSA indexer"),
-        (SPEC_ARGS, GLM53, _nextn_model(), 2, "TP2"),
+        (SPEC_ARGS, GLM53, _nextn_model(), 1, "TP1"),
         (SPEC_ARGS, GLM53, _nextn_model(eh=_ReplicatedLinear()), 8, "eh_proj is a"),
         # GLM-5.2's MXFP4 checkpoint: bf16 NextN experts (copied as block FP8) and
         # an unquantized ReplicatedLinear eh_proj
@@ -420,11 +473,43 @@ class _Runtime:
         self.precompiled = True
 
 
+# SGLang's widths for the draft: every multiple of the draft tokens up to 16 rows
+# (sglang/srt/kernel_plugins/amd/binding.py); an extend runs at the next kernel
+# width of its rows, up to the TP size's cap (16 at TP8, 12 at TP4), and TP2 only
+# at the width it builds.
+def _routed(tokens: int) -> tuple:
+    return tuple(range(tokens, 17, tokens))
+
+
+BUILDS = [
+    (8, _routed(4), 4, [4, 8, 12, 16], [2, 4]),
+    (4, _routed(4), 4, [4, 8, 12], [2, 4]),
+    (8, _routed(3), 3, [4, 8, 12, 16], [2, 4]),
+    (4, _routed(3), 3, [4, 8, 12], [2, 4]),
+    (8, _routed(2), 2, [2, 4, 8, 12, 16], [2, 4]),
+    (4, _routed(2), 2, [2, 4, 8, 12], [2, 4]),
+    (8, _routed(5), 5, [8, 12, 16], [2, 4]),
+    (4, _routed(5), 5, [8, 12], [2, 4]),
+    (8, _routed(6), 6, [8, 12], [2, 4]),
+    (4, _routed(6), 6, [8, 12], [2, 4]),
+    (8, _routed(7), 7, [8, 16], [2, 4]),
+    (4, _routed(7), 7, [8], [2, 4]),
+    # TP2 builds width 4 only
+    (2, _routed(4), 4, [4], [4]),
+    (2, _routed(2), 2, [4], [4]),
+    # No exact width for these draft extends, even when the target verifies them.
+    (2, _routed(3), 3, [], [4]),
+    (2, _routed(6), 6, [], [4]),
+]
+
+
 @pytest.mark.parametrize(
-    "tp, extend, decode", [(8, [4, 8], [2, 4]), (4, [4, 8], [2, 4])]
+    "tp, routed, tokens, extend, decode",
+    BUILDS,
+    ids=[f"tp{t}-{n}tokens" for t, _, n, _, _ in BUILDS],
 )
 def test_the_build_runs_the_nextn_launches_and_installs_the_wrapper(
-    tp, extend, decode, caplog
+    tp, routed, tokens, extend, decode, caplog
 ):
     from sgl_amd_mono.glm53.gfx950 import runner, weights
 
@@ -462,7 +547,12 @@ def test_the_build_runs_the_nextn_launches_and_installs_the_wrapper(
                 ),
             },
         ),
-        mock.patch("sglang.srt.runtime_context.get_spec", return_value=SPEC_ARGS),
+        mock.patch(
+            "sglang.srt.runtime_context.get_spec",
+            return_value=SimpleNamespace(
+                **{**vars(SPEC_ARGS), "speculative_num_draft_tokens": tokens}
+            ),
+        ),
         mock.patch(
             "sglang.srt.runtime_context.get_parallel",
             return_value=SimpleNamespace(
@@ -501,7 +591,7 @@ def test_the_build_runs_the_nextn_launches_and_installs_the_wrapper(
             runner, "Glm53HeadOp", lambda rt, w: built.append(("head", rt)) or rt
         ),
     ]
-    ctx = SimpleNamespace(widths=(4, 8), deadline_s=60.0, copies={})
+    ctx = SimpleNamespace(widths=routed, deadline_s=60.0, copies={})
     with contextlib.ExitStack() as stack:
         for p in patches:
             stack.enter_context(p)
@@ -529,6 +619,14 @@ def test_the_build_runs_the_nextn_launches_and_installs_the_wrapper(
     assert all(rt.precompiled for rt in nextn + heads)
     assert "forward" in lm.__dict__ and isinstance(draft, mtp._Draft)
     assert "run the NextN launches, routed by the spec's wrapper" in caplog.text
+    # every draft extend of whole requests runs a built launch or SGLang's path
+    draft.extend_rows = tokens
+    for R in range(1, 16 // tokens + 2):
+        rows = R * tokens
+        kind = draft._kind(_step("DRAFT_EXTEND_V2", R, rows))
+        # an extend runs at the next kernel width of its rows, if that was built
+        width = glm53._width(rows) if rows <= max(extend, default=0) else None
+        assert kind == (("index", width) if width in extend else None)
 
 
 # ------------------------------------------------------------- draft check metrics
@@ -682,7 +780,7 @@ def _interpreted_tables(W, S, with_seed):
     return differ, control, check.seed_mismatch(a, out, S)
 
 
-@pytest.mark.parametrize("W, S", [(2, 1), (4, 3), (4, 4), (8, 5)])
+@pytest.mark.parametrize("W, S", [(2, 1), (4, 3), (4, 4), (8, 5), (12, 11), (16, 16)])
 @pytest.mark.parametrize("with_seed", [False, True], ids=["positions", "seed"])
 def test_the_step_tables_equal_the_torch_ops(W, S, with_seed):
     differ, control, seed_bad = triton_interpreter.run(

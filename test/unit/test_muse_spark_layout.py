@@ -58,6 +58,9 @@ def test_kattn_scratch_covers_every_partial(s, ql):
 
 @pytest.mark.parametrize("s", [1, 4, 8, 16])
 def test_k3_bf16_lds_and_mid_fit(s):
+    # The stage modules build FlyDSL kernels with AITER's buffer ops: the CPU runner
+    # has no AITER, the unit tests in the SGLang ROCm image run this.
+    pytest.importorskip("aiter")
     from sgl_amd_mono.muse_spark.gfx950.config import INTER, TOP_K
     from sgl_amd_mono.muse_spark.gfx950.stages import ffn
 
@@ -67,6 +70,9 @@ def test_k3_bf16_lds_and_mid_fit(s):
 
 @pytest.mark.parametrize("npes", [1, 8])
 def test_sym_layout_zs_regions_disjoint_and_sized(npes):
+    # The stage modules build FlyDSL kernels with AITER's buffer ops: the CPU runner
+    # has no AITER, the unit tests in the SGLang ROCm image run this.
+    pytest.importorskip("aiter")
     from sgl_amd_mono.muse_spark.gfx950.stages import ffn, post_attn
 
     lay = ffn.k3_sym_layout(npes)

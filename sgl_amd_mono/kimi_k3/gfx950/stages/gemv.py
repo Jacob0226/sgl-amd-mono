@@ -103,11 +103,12 @@ def rows_to_lds(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0):
     ``src`` -> LDS (``xrow`` a row), 16 B a lane."""
     ldk = k if ldk is None else ldk
     words = s * k // 8
-    for i in range_constexpr((words + THREADS - 1) // THREADS):
-        e = fx.min(tid + THREADS * i, words - 1)
-        t = e // (k // 8)
-        kk = e % (k // 8) * 8
-        v = fx.Vector(
+    rounds = (words + THREADS - 1) // THREADS
+    es = [fx.min(tid + THREADS * i, words - 1) for i in range(rounds)]
+    tk = [(e // (k // 8), e % (k // 8) * 8) for e in es]
+    # every round's load before any LDS store, so none waits for an earlier one
+    vs = [
+        fx.Vector(
             bo.buffer_load(
                 rsrc(src),
                 (t * ldk + k0 + kk) // 2,
@@ -116,8 +117,12 @@ def rows_to_lds(tid, src, k, s, xl, xrow, cm=0, ldk=None, k0=0):
                 cache_modifier=cm,
             )
         )
+        for t, kk in tk
+    ]
+    for i in range_constexpr(rounds):
+        t, kk = tk[i]
         if tid + THREADS * i < words:
-            fx.ptr_store(v, xl + (t * xrow + kk) // 2)
+            fx.ptr_store(vs[i], xl + (t * xrow + kk) // 2)
     gpu.barrier()
 
 
