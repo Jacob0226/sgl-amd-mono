@@ -19,6 +19,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 import sgl_amd_mono
 from sgl_amd_mono.glm53_flash import HF_CONFIG, LINEAR_ATTN_CONFIG
 from sgl_amd_mono.glm53_flash import spec as flash
+from sgl_amd_mono.glm53_flash import state_dtypes
 
 # GLM-5.3-Flash's text-model layer structure (its config.json)
 TEXT = SimpleNamespace(
@@ -257,7 +258,7 @@ def test_the_state_dtype_is_the_pool_s_not_the_checkpoint_s(monkeypatch):
     text = SimpleNamespace(**{**vars(TEXT), "mamba_ssm_dtype": "float16"})
     config = SimpleNamespace(**{**vars(FLASH), "text_config": text})
     assert flash.SPEC.config_disable_reasons(_cfg(), config) == []
-    assert flash._state_dtypes().temporal == torch.float32
+    assert state_dtypes().temporal == torch.float32
     assert seen == [None, None]
 
 

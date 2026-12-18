@@ -1,6 +1,7 @@
 """GLM-5.3-Flash's wide launch on CPU: the one spec that takes it on a server with
 ``--enable-linear-replayssm-spec``, the widths it adds, its config and model
-refusal reasons, and the steps its forward hands back to the model's forward.
+refusal reasons, the KDA state dtype it builds for, the KDA rows a step names, and
+the steps its forward hands back to the model's forward.
 SGLang checks the spec's declared requirements, the same way for every spec."""
 
 from types import SimpleNamespace
@@ -83,6 +84,142 @@ def test_config_reasons(monkeypatch, cfg, temporal, conv, want):
     _flydsl(monkeypatch, True)
     reasons = flash.SPEC.config_disable_reasons(cfg, FLASH)
     assert len(reasons) == 1 and want in reasons[0], reasons
+
+
+def test_the_state_dtype_is_the_pool_s_not_the_checkpoint_s(monkeypatch):
+    # as the narrow launches: SGLang allocates the pool with mamba2_state_dtype(None),
+    # so a mamba_ssm_dtype in the checkpoint's config reaches neither check nor build
+    import sys
+
+    import sglang.srt.configs.mamba_utils as mamba_utils
+    import sglang.srt.runtime_context as runtime_context
+
+    import sgl_amd_mono.common
+
+    seen, built = [], []
+
+    def dtypes(config):
+        seen.append(config)
+        return SimpleNamespace(temporal=torch.bfloat16, conv=torch.bfloat16)
+
+    class Wide:
+        def __init__(self, model, rank, group, device, L, state_bf16, *rest):
+            built.append(state_bf16)
+
+        def warmup(self):
+            pass
+
+    monkeypatch.setattr(mamba_utils, "mamba2_state_dtype", dtypes)
+    _flydsl(monkeypatch, True)
+    text = SimpleNamespace(**{**vars(TEXT), "mamba_ssm_dtype": "float32"})
+    config = SimpleNamespace(text_config=text)
+    assert flash.SPEC.config_disable_reasons(_cfg(), config) == []
+
+    guard = SimpleNamespace(MAX_DEADLINE_TICKS=10**10, CLOCK_HZ=10**8)
+    monkeypatch.setitem(sys.modules, "sgl_amd_mono.common.guard", guard)
+    monkeypatch.setattr(sgl_amd_mono.common, "guard", guard, raising=False)
+    monkeypatch.setattr(wide, "Wide", Wide)
+    monkeypatch.setattr(
+        runtime_context,
+        "get_parallel",
+        lambda: SimpleNamespace(tp_rank=0, tp_group=SimpleNamespace(cpu_group=None)),
+    )
+    monkeypatch.setattr(
+        runtime_context,
+        "get_spec",
+        lambda: SimpleNamespace(speculative_num_draft_tokens=6),
+    )
+    monkeypatch.setattr(
+        runtime_context, "get_device", lambda: SimpleNamespace(watchdog_timeout=300)
+    )
+    norm = SimpleNamespace(weight=torch.zeros(1))
+    model = SimpleNamespace(
+        model=SimpleNamespace(layers=[SimpleNamespace(input_layernorm=norm)])
+    )
+    ws.build(model, config, SimpleNamespace(deadline_s=10.0, copies={}))
+    assert built == [True] and seen == [None, None], (built, seen)
+
+
+# Four requests, the second a pad, in a bucket of six: state slots, request units
+# and batch rows (req_pool_indices) out of order, with gaps. A pad's unified-memory
+# verify scratch row is the request sub-pool's padding unit, not -1.
+SLOTS = [9, -1, 4, 6]
+UNITS = [13, -1, 2, 7]
+SCRATCH = [13, 1, 2, 7]
+REQ_ROWS = [5, 0, 11, 3]
+
+
+@pytest.mark.parametrize(
+    "ring, unified, want_iw, want_ring",
+    [
+        # the static pool's slot ring: verify scratch at the batch position
+        (False, False, [0, 1, 2, 3], SLOTS),
+        # host-only checkpoints: a request-scoped ring on the static pool
+        (True, False, [0, 1, 2, 3], UNITS),
+        # unified memory: ring and verify scratch by request unit
+        (True, True, SCRATCH, UNITS),
+    ],
+)
+def test_kda_rows_are_the_ones_sglang_s_verify_writes(
+    monkeypatch, ring, unified, want_iw, want_ring
+):
+    import sglang.srt.model_executor.forward_context as forward_context
+
+    t = lambda v: torch.tensor(v, dtype=torch.int64)  # noqa: E731
+    fm = SimpleNamespace(
+        mamba_cache_indices=t(SLOTS + [-1, -1]),
+        request_units=t(UNITS + [-1, -1]) if ring else None,
+        verify_scratch_rows=t(SCRATCH + [1, 1]) if unified else None,
+    )
+    kb = SimpleNamespace(
+        forward_metadata=fm,
+        verify_intermediate_state_indices=torch.arange(6, dtype=torch.int32),
+        req_to_token_pool=SimpleNamespace(size=32),
+        state_pool=SimpleNamespace(replayssm_request_ring=ring),
+    )
+    monkeypatch.setattr(
+        forward_context,
+        "get_attn_backend",
+        lambda: SimpleNamespace(linear_attn_backend=kb),
+    )
+    runner = object.__new__(wide.Wide)
+    runner.kda_ready = True
+    bufs = {
+        k: torch.zeros(6, dtype=torch.int32) for k in ("slots", "iw_idx", "ring_idx")
+    }
+    fb = SimpleNamespace(req_pool_indices=t(REQ_ROWS + [0, 0]))
+    runner._kda_step(fb, 4, bufs)
+    assert bufs["slots"].tolist() == SLOTS + [-1, -1]
+    assert bufs["iw_idx"].tolist() == want_iw + [-1, -1]
+    assert bufs["ring_idx"].tolist() == want_ring + [-1, -1]
+
+
+def test_a_request_ring_without_rows_is_refused(monkeypatch):
+    import sglang.srt.model_executor.forward_context as forward_context
+
+    fm = SimpleNamespace(
+        mamba_cache_indices=torch.tensor([3]),
+        request_units=None,
+        verify_scratch_rows=None,
+    )
+    kb = SimpleNamespace(
+        forward_metadata=fm,
+        verify_intermediate_state_indices=torch.arange(1, dtype=torch.int32),
+        req_to_token_pool=SimpleNamespace(size=8),
+        state_pool=SimpleNamespace(replayssm_request_ring=True),
+    )
+    monkeypatch.setattr(
+        forward_context,
+        "get_attn_backend",
+        lambda: SimpleNamespace(linear_attn_backend=kb),
+    )
+    runner = object.__new__(wide.Wide)
+    runner.kda_ready = True
+    bufs = {
+        k: torch.zeros(1, dtype=torch.int32) for k in ("slots", "iw_idx", "ring_idx")
+    }
+    with pytest.raises(RuntimeError, match="without rows"):
+        runner._kda_step(SimpleNamespace(req_pool_indices=torch.tensor([2])), 1, bufs)
 
 
 def test_config_reasons_name_another_model_and_a_missing_flydsl(monkeypatch):

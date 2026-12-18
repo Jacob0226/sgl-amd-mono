@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """GLM-5.3-Flash's wide verify launch (``glm53_flash.gfx950.wide``) against torch, at
 the request counts of the smallest, a middle and the largest MoE order, at TP4: each
-launch the server builds (a KDA layer's, on its own and after a run's first layer
+launch the server builds (a KDA layer's, on its own, on out-of-order state, window
+and ring rows with pad requests, and after a run's first layer
 (``--t1``: the previous MoE's all-reduce and mHC write-back); a DSA layer's seams
 before and after its attention) and a chain of launches eager and replayed in a HIP
 graph. Each script prints PASS or FAIL (``glm53_flash_wide/*.py`` say what each
@@ -50,6 +51,9 @@ class TestMonoGlm53FlashWideKernels(CustomTestCase):
 
     def test_layer_launch(self):
         self._run("layer_bench.py", "--reqs", REQS, tp=wide.TP)
+
+    def test_layer_launch_on_nonconsecutive_rows_and_pads(self):
+        self._run("layer_bench.py", "--reqs", REQS, "--scatter", tp=wide.TP)
 
     def test_layer_launch_after_a_runs_first_layer(self):
         self._run("layer_bench.py", "--reqs", REQS, "--t1", tp=wide.TP)

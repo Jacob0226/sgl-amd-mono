@@ -39,8 +39,13 @@ SGLANG_READS = {
         "SGLANG_SIMULATE_UNIFORM_EXPERTS",
         "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS",
     ),
+    "srt/layers/attention/hybrid_linear_attn_backend.py": (
+        "request_units",
+        "verify_scratch_rows",
+    ),
     "srt/layers/attention/linear/utils.py": (
         "select_verify_intermediate_state_indices",
+        "select_verify_intermediate_state_indices(request_scratch_rows)",
     ),
     "srt/layers/layer_boundary/adapters/attention.py": (
         "AttentionInputs",
@@ -59,6 +64,7 @@ SGLANG_READS = {
         "is_expert_remapping_enabled",
     ),
     "srt/layers/zero_copy_context.py": ("set_moe_output",),
+    "srt/mem_cache/memory_pool.py": ("replayssm_request_ring",),
     "srt/model_executor/forward_context.py": ("get_attn_backend",),
     "srt/models/glm5_next.py": ("Glm5NextMoE",),
     "srt/utils/common.py": ("BumpAllocator",),
@@ -75,6 +81,19 @@ def _say(msg):
 
     if not dist.is_initialized() or dist.get_rank() == 0:
         print(f"[glm53 wide] {msg}", flush=True)
+
+
+def _run(v, *args):
+    """Run a build's launch. A call of the ``@flyc.jit`` function traces the launch
+    again before it finds its code (about a second for a layer launch), so the first
+    call compiles a ``CompiledFunction`` (which also runs it) and later calls use it."""
+    compiled = v.get("compiled")
+    if compiled is None:
+        import flydsl.compiler as flyc
+
+        v["compiled"] = flyc.compile(v["launch"], *args)
+    else:
+        compiled(*args)
 
 
 def is_covered(layer) -> bool:
@@ -377,7 +396,9 @@ class Wide:
     # ------------------------------------------------------------ KDA state
     def _kda_step(self, fb, R, bufs):
         """The step's KDA rows (device work only: a graph replays it): request r's
-        state slot, its verify window row and its ring row; pad requests -1."""
+        state slot, its verify window row and its ring row, the rows SGLang's KDA
+        verify writes and its commit reads; the launch writes no row of a pad
+        request (slot -1)."""
         from sglang.srt.layers.attention.linear.utils import (
             select_verify_intermediate_state_indices,
         )
@@ -386,15 +407,21 @@ class Wide:
         kb = get_attn_backend().linear_attn_backend
         fm = kb.forward_metadata
         slots = fm.mamba_cache_indices[:R]
+        # unified memory keeps the verify scratch by request unit, else batch position
         vrows = select_verify_intermediate_state_indices(
             kb.verify_intermediate_state_indices,
             fb.req_pool_indices,
             lambda: slots >= 0,
             kb.req_to_token_pool.size,
+            fm.verify_scratch_rows,
         )[:R]
+        # a request-scoped ring (unified memory, host-only checkpoints) by request
+        # unit, a slot ring by state slot
         ring = slots
         if kb.state_pool is not None and kb.state_pool.replayssm_request_ring:
-            ring = fm.replayssm_ring_indices[:R]
+            if fm.request_units is None:
+                raise RuntimeError("a request-scoped ReplaySSM ring without rows")
+            ring = fm.request_units[:R]
         for k, v in (("slots", slots), ("iw_idx", vrows), ("ring_idx", ring)):
             bufs[k].fill_(-1)
             bufs[k][:R] = v.to(torch.int32)
@@ -402,6 +429,12 @@ class Wide:
             self.kda_ready = True
             for ly in self.layers.values():
                 self._bind(ly, kb)
+            by_unit = fm.verify_scratch_rows is not None
+            _say(
+                f"KDA ring rows by {'state slot' if ring is slots else 'request unit'}, "
+                f"verify scratch rows by "
+                f"{'request unit' if by_unit else 'batch position'}"
+            )
 
     def _bind(self, ly, kb):
         c = kb.state_layer_cache(ly.i)
@@ -511,7 +544,8 @@ class Wide:
             v["epoch"],
             v["scratch"],
         )
-        v["launch"](
+        _run(
+            v,
             *[t.data_ptr() for t in ptrs],
             v["peers"].addresses.data_ptr(),
             self.rank,
@@ -519,7 +553,7 @@ class Wide:
             bufs["sbuf"].data_ptr(),
             cur["moe"].data_ptr(),
             m,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def _seam(self, bufs, kind, t1, mhc4, out4, r_in, prev, ly, cur, m):
@@ -549,7 +583,8 @@ class Wide:
             + [p(v["epoch"]), p(v["scratch"])]
         )
         assert len(ptrs) == 48, len(ptrs)
-        v["launch"](
+        _run(
+            v,
             *ptrs,
             v["peers"].addresses.data_ptr(),
             self.rank,
@@ -557,7 +592,7 @@ class Wide:
             bufs["sbuf"].data_ptr() if route else 0,
             p(cur["moe"]) if route else 0,
             m,
-            stream=torch.cuda.current_stream(),
+            torch.cuda.current_stream(),
         )
 
     def _attention(self, dl, positions, x, fb, zero_allocator):

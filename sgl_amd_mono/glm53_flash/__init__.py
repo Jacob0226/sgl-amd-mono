@@ -9,6 +9,9 @@ ca328e297b, Apache-2.0), whose kernel comes from ROCm/aiter#6173 at c39b56c36
 origin.
 """
 
+# The SGLang names this module reads (test/unit/test_contract.py pins them)
+SGLANG_READS = {"srt/configs/mamba_utils.py": ("mamba2_state_dtype",)}
+
 # GLM-5.3-Flash's text-model shapes, routing and activation, which the kernel builds in
 HF_CONFIG = dict(
     model_type="glm5_next_text",
@@ -66,6 +69,15 @@ def checkpoint_reasons(hf_config) -> list[str]:
         for key, want in LINEAR_ATTN_CONFIG.items()
         if linear.get(key) != want
     ]
+
+
+def state_dtypes():
+    """The KDA state pool's dtypes. GLM-5.3-Flash's cache params name no dtype, so
+    SGLang allocates the pool with ``mamba2_state_dtype(None)``: ``--mamba-ssm-dtype``,
+    never a ``mamba_ssm_dtype`` in the checkpoint's config."""
+    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
+
+    return mamba2_state_dtype(None)
 
 
 def state_reasons(dtypes) -> list[str]:

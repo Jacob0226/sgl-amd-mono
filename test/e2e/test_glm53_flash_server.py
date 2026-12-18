@@ -290,7 +290,12 @@ class TestMonokernelWide(CustomTestCase):
         print(
             f"{metrics=} wide accept {accept:.3f} over {len(on_wide)} of {len(logs)} logs"
         )
-        self.assertIn("[glm53 wide]", log)
+        # unified memory (request-unit ring and scratch) refuses MTP on a DSA model,
+        # and host-only checkpoints (request-unit ring) need HiCache, which the
+        # monokernels refuse; test_glm53_flash_wide_spec.py covers both mappings
+        self.assertIn(
+            "KDA ring rows by state slot, verify scratch rows by batch position", log
+        )
         self.assertGreaterEqual(len(on_wide), 20)
         self.assertGreater(metrics["score"], GSM8K_BOUND)
         self.assertGreater(accept, WIDE_ACCEPT_BOUND)

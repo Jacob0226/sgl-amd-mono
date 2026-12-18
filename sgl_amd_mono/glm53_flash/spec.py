@@ -57,6 +57,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
 from sgl_amd_mono.common.plan import BLOCKS
 from sgl_amd_mono.glm53_flash import (
     checkpoint_reasons,
+    state_dtypes,
     state_reasons,
     wide,
     wide_spec,
@@ -106,7 +107,6 @@ SGLANG_READS = {
         "moe_layer_freq",
         "linear_attn_config",
     ),
-    "srt/configs/mamba_utils.py": ("mamba2_state_dtype",),
     "srt/environ.py": (
         "SGLANG_SIMULATE_UNIFORM_EXPERTS",
         "SGLANG_SIMULATE_ROUND_ROBIN_EXPERTS",
@@ -266,15 +266,6 @@ def _dense(config, i: int) -> bool:
     return i < _text(config).first_k_dense_replace
 
 
-def _state_dtypes():
-    """The KDA state pool's dtypes. GLM-5.3-Flash's cache params name no dtype, so
-    SGLang allocates the pool with ``mamba2_state_dtype(None)``: ``--mamba-ssm-dtype``,
-    never a ``mamba_ssm_dtype`` in the checkpoint's config."""
-    from sglang.srt.configs.mamba_utils import mamba2_state_dtype
-
-    return mamba2_state_dtype(None)
-
-
 def _replayssm_spec() -> bool:
     """Whether this server's MTP verifies on SGLang's ReplaySSM ring, which the wide
     launch serves and the narrow launches exclude."""
@@ -306,7 +297,7 @@ def _config_disable_reasons(cfg, hf_config) -> list[str]:
         for arg, ok in _NARROW_ARGS.items()
         if getattr(cfg, arg) not in ok
     ]
-    reasons += state_reasons(_state_dtypes())
+    reasons += state_reasons(state_dtypes())
     if cfg.page_size not in (None, PAGE_SIZE):
         reasons.append(
             f"--page-size {cfg.page_size}: the kpool caches need {PAGE_SIZE}"
@@ -913,7 +904,7 @@ def _build(model, hf_config, ctx) -> _Built:
         if sp.speculative_algorithm is not None
         else 1
     )
-    state_bf16 = _state_dtypes().temporal == torch.bfloat16
+    state_bf16 = state_dtypes().temporal == torch.bfloat16
     runtimes, heads = {}, {}
     cap = TP_MAX_ROWS.get(tp, max(WIDTHS))
     widths = sorted({_width(r) for r in ctx.widths if r <= cap})

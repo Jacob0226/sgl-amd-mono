@@ -5,13 +5,17 @@ torch and the KDA task alone:
     R_in    (``--t1``) ``_mhc_post_torch`` of the rank-order sum of the MoE partials
             (bitwise); then the residual every check below uses
     core    the KDA task (``kda.standalone``) on the launch's own proj (bitwise)
+    ring, window   each live request's rows, the task's (bitwise); no other row
+            written, no state or conv state changed. ``--scatter``: the launch's
+            slots, window and ring rows out of order with gaps, two pad requests
+            whose window and ring rows are valid
     o       sum over ranks of core_r @ W_o,r^T (bf16 tolerance); every rank the same bits
     R_mid   ``_mhc_post_torch`` of the launch's o (bitwise)
     x_f, post_f, comb_f   ``_mhc_pre_torch`` + RMSNorm of R_mid
     ids, w  top-8 of sigmoid(x_f @ W_r^T) + bias (torch, the launch's x_f): the picked
             set (near-ties excused), weights; every rank the same bits
 
-    torchrun --nproc-per-node 4 layer_bench.py [--reqs 3,6,16] [--t1] [--no-body --stop agate|route] [--time]
+    torchrun --nproc-per-node 4 layer_bench.py [--reqs 3,6,16] [--t1] [--scatter] [--no-body --stop agate|route] [--time]
 """
 
 import argparse
@@ -24,9 +28,6 @@ import torch.distributed as dist
 os.environ.setdefault("SGLANG_USE_AITER", "1")
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-sys.path.insert(0, os.path.join(os.path.dirname(HERE), "kimi_k31"))
-
-from tile_bench import bench  # noqa: E402
 
 from sgl_amd_mono.common.peer import PeerBuffer  # noqa: E402
 from sgl_amd_mono.glm53_flash.gfx950.config import (  # noqa: E402
@@ -88,6 +89,32 @@ def rel(a, b):
     return ((a - b).norm() / b.norm().clamp_min(1e-30)).item()
 
 
+def bench(fn, ws, iters=48):
+    """Microseconds a call of ``fn(w)``, ``iters`` calls over ``ws`` replayed in a
+    HIP graph."""
+    for w in ws[:3]:
+        fn(w)
+    torch.cuda.synchronize()
+    s = torch.cuda.Stream()
+    with torch.cuda.stream(s):
+        for w in ws:
+            fn(w)
+    torch.cuda.synchronize()
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g, stream=s):
+        for i in range(iters):
+            fn(ws[i % len(ws)])
+    g.replay()
+    torch.cuda.synchronize()
+    st, en = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    st.record()
+    for _ in range(5):
+        g.replay()
+    en.record()
+    torch.cuda.synchronize()
+    return st.elapsed_time(en) / (5 * iters) * 1000
+
+
 def gather(t):
     out = [torch.empty_like(t) for _ in range(dist.get_world_size())]
     dist.all_gather(out, t.contiguous())
@@ -144,20 +171,46 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
     cs_idx = idx.clone()
     if reqs > 2:
         cs_idx[1] = -1
+    if a.scatter and reqs > 3:
+        cs_idx[-1] = -1
 
-    def kbufs():
+    def kbufs(n):
         return dict(
-            rawv=torch.zeros(slots, NH, L, KD, device=dev, dtype=torch.bfloat16),
-            rawk=torch.zeros(slots, NH, L, KD, device=dev, dtype=torch.bfloat16),
-            ring_g=torch.zeros(slots, NH, L, KD, device=dev),
-            ring_beta=torch.zeros(slots, NH, L, device=dev),
-            iw=torch.zeros(
-                slots, tt, 3, 3 * P, device=dev, dtype=torch.bfloat16
-            ).transpose(2, 3),
+            rawv=torch.zeros(n, NH, L, KD, device=dev, dtype=torch.bfloat16),
+            rawk=torch.zeros(n, NH, L, KD, device=dev, dtype=torch.bfloat16),
+            ring_g=torch.zeros(n, NH, L, KD, device=dev),
+            ring_beta=torch.zeros(n, NH, L, device=dev),
+            iw=torch.zeros(n, tt, 3, 3 * P, device=dev, dtype=torch.bfloat16).transpose(
+                2, 3
+            ),
             core=torch.zeros(m, P, device=dev, dtype=torch.bfloat16),
         )
 
-    mine, ref = kbufs(), kbufs()
+    # The launch's rows. --scatter: its state slots, verify window rows and ring rows
+    # three different orders with gaps, the reference's rows 1 .. reqs; a pad
+    # request's window and ring rows valid (unified memory's padding unit), its slot -1
+    conv_l, state_l, cs_l = conv_st, state, cs_idx
+    iw_l = h0_l = ring_l = idx
+    rows_l = slots
+    if a.scatter:
+        rows_l = 3 * reqs + 4
+
+        def order(seed):
+            g = torch.Generator().manual_seed(seed)
+            return torch.randperm(rows_l, generator=g)[:reqs].to(dev, torch.int32)
+
+        slot_l, iw_l, ring_l = order(1), order(2), order(3)
+        cs_l = torch.where(cs_idx >= 0, slot_l, -1)
+        h0_l = cs_l
+        base = conv_st.transpose(1, 2)
+        conv_b = torch.zeros(rows_l, *base.shape[1:], device=dev, dtype=base.dtype)
+        conv_b[slot_l.long()] = base[idx.long()]
+        conv_l = conv_b.transpose(1, 2)
+        state_l = torch.zeros(rows_l, *state.shape[1:], device=dev, dtype=state.dtype)
+        state_l[slot_l.long()] = state[idx.long()]
+    conv0, state0 = conv_l.clone(), state_l.clone()
+
+    mine, ref = kbufs(rows_l), kbufs(slots)
     z = lambda *s, dt=torch.float32: torch.zeros(*s, device=dev, dtype=dt)  # noqa: E731
     x_a, post_a, comb_a = z(m, HIDDEN, dt=torch.bfloat16), z(m, HC), z(m, HC * HC)
     proj = z(m, NPROJ, dt=torch.bfloat16)
@@ -186,8 +239,8 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
     peers.bytes.zero_()
     iw_s = mine["iw"].stride()
     ints = (
-        conv_st.stride(0),
-        conv_st.stride(2),
+        conv_l.stride(0),
+        conv_l.stride(2),
         iw_s[0],
         iw_s[1],
         iw_s[3],
@@ -210,20 +263,20 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
         w_in,
         proj,
         conv_w,
-        conv_st,
-        cs_idx,
+        conv_l,
+        cs_l,
         mine["iw"],
-        idx,
+        iw_l,
         w_fgb,
         a_log,
         dt_bias,
-        state,
-        idx,
+        state_l,
+        h0_l,
         mine["rawv"],
         mine["rawk"],
         mine["ring_g"],
         mine["ring_beta"],
-        idx,
+        ring_l,
         on_w,
         mine["core"],
         w_o,
@@ -317,9 +370,23 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
         kl(*[t.data_ptr() for t in kp], *ints, stream=torch.cuda.current_stream())
         torch.cuda.synchronize()
         errs["core"] = rel(mine["core"], ref["core"])
-        errs["ring_bad"] = sum(
-            int((mine[k] != ref[k]).sum())
-            for k in ("rawv", "rawk", "ring_g", "ring_beta", "iw")
+        # each live request's ring and window rows hold the reference's; no other
+        # row is written, a pad request's named rows included
+        live = (cs_idx >= 0).nonzero().flatten()
+        bad = 0
+        for keys, at in (
+            (("rawv", "rawk", "ring_g", "ring_beta"), ring_l),
+            (("iw",), iw_l),
+        ):
+            rows = at.long()[live]
+            rest = torch.ones(rows_l, dtype=torch.bool, device=dev)
+            rest[rows] = False
+            for k in keys:
+                bad += int((mine[k][rows] != ref[k][idx.long()[live]]).sum())
+                bad += int((mine[k][rest] != 0).sum())
+        errs["ring_bad"] = bad
+        errs["state_bad"] = int((conv_l != conv0).sum()) + int(
+            (state_l != state0).sum()
         )
         errs["proj"] = rel(proj, (x_a.float() @ w_in.float().T).to(torch.bfloat16))
     if not a.no_body:
@@ -402,6 +469,7 @@ def run(a, reqs, sbf, rank, tp, dev, cpu):
         "route_ranks": 0.0,
         "sort_bad": 0,
         "ring_bad": 0,
+        "state_bad": 0,
         "pad_bad": 0,
     }
     return all(errs[k] <= v for k, v in tol.items() if k in errs)
@@ -480,6 +548,11 @@ def main():
     ap.add_argument("--launches", type=int, default=10)
     ap.add_argument("--time", action="store_true")
     ap.add_argument("--t1", action="store_true")
+    ap.add_argument(
+        "--scatter",
+        action="store_true",
+        help="state slots, window and ring rows out of order with gaps, two pads",
+    )
     ap.add_argument(
         "--no-body",
         action="store_true",
