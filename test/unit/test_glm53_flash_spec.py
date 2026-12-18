@@ -709,7 +709,7 @@ def _routed_step(monkeypatch, capture=None):
     slots = torch.tensor([5], dtype=torch.int32)
     linear = SimpleNamespace(
         forward_metadata=SimpleNamespace(mamba_cache_indices=slots),
-        _track_mamba_state_decode=lambda fb, conv, rec, idx, i: tracked.append(
+        track_mamba_state_decode=lambda fb, conv, rec, idx, i: tracked.append(
             (conv, i, idx.tolist())
         ),
     )
